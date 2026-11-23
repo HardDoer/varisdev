@@ -414,11 +414,17 @@ void test(
     await saveToolSettings('agents', {
       allowedModels: ['compaction-fixture/worker-model'],
     });
+    for (const name of ['agent_status', 'agent_wait']) {
+      assert.equal(session.getToolDefinition(name)?.exposure, 'deferred');
+      assert.ok(!session.getActiveToolNames().includes(name));
+      assert.ok(session.getCallableToolNames().includes(name));
+    }
     async function tool<T>(name: string, parameters: Record<string, unknown>) {
-      const registered = session.agent.state.tools.find(
-        tool => tool.name === name,
-      );
-      assert.ok(registered, `Missing tool ${name}`);
+      // Deferred tools are callable without being declared to the model.
+      const registered = session.extensionRunner
+        .createToolContext('fixture-call', undefined)
+        .tools.find(tool => tool.name === name);
+      assert.ok(registered, `Missing callable tool ${name}`);
       return (await registered.execute('fixture-call', parameters))
         .details as T;
     }
@@ -435,6 +441,11 @@ void test(
     assert.ok(initial.resultFile);
     assert.ok(initial.sessionFile);
 
+    // Prepare compactable parent history before resuming the gated worker:
+    // a normal parent turn now waits for its outstanding automatic results.
+    await session.prompt(ORIGINAL);
+    await session.prompt(FOLLOW_UP);
+
     await tool('agent_send', {id, message: 'RESUMED WORKER TASK'});
     await workerReady.promise;
     await tool('agent_send', {id, message: 'QUEUED WORKER TASK'});
@@ -445,11 +456,17 @@ void test(
     const inbox = await tool('agent_inbox', {});
     assert.match(JSON.stringify(inbox), /Worker evidence ready/);
 
-    await session.prompt(ORIGINAL);
-    await session.prompt(FOLLOW_UP);
     await session.compact();
     assert.equal(summaries.length, 1);
-    assert.deepEqual(await status(), before);
+    const after = await status();
+    // Inspecting status renews retention, but no other worker state may change.
+    assert.ok(
+      Date.parse(after.agents[0].lastUsedAt!) >=
+        Date.parse(before.agents[0].lastUsedAt!),
+    );
+    assert.deepEqual(after, {
+      agents: [{...before.agents[0], lastUsedAt: after.agents[0].lastUsedAt}],
+    });
     assert.deepEqual(await tool('agent_inbox', {}), inbox);
     assert.equal(await readFile(initial.resultFile, 'utf8'), initial.output);
 

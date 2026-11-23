@@ -4,6 +4,7 @@ import {
   mkdir,
   mkdtemp,
   readFile,
+  realpath,
   rm,
   stat,
   writeFile,
@@ -407,8 +408,12 @@ void test(
   'relative file and config paths bind before cwd changes and remain authoritative in continuations',
   {timeout: 15000},
   async t => {
-    const home = await mkdtemp(join(tmpdir(), 'varisdev-relative-binding-'));
-    t.after(() => rm(home, {recursive: true, force: true}));
+    const directory = await mkdtemp(
+      join(tmpdir(), 'varisdev-relative-binding-'),
+    );
+    t.after(() => rm(directory, {recursive: true, force: true}));
+    // The child resolves relative paths from its physical working directory.
+    const home = await realpath(directory);
     const other = join(home, 'other-cwd');
     await mkdir(other);
     const cases = [

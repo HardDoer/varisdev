@@ -97,6 +97,33 @@ export default async function () {
       const tempDir = join(directory, 'tmp');
       await mkdir(agentDir);
       await mkdir(tempDir);
+      await writeFile(
+        join(agentDir, 'settings.json'),
+        JSON.stringify({
+          defaultProvider: 'startup-fixture',
+          defaultModel: 'offline',
+        }),
+      );
+      await writeFile(
+        join(agentDir, 'models.json'),
+        JSON.stringify({
+          providers: {
+            'startup-fixture': {
+              api: 'openai-completions',
+              baseUrl: 'http://127.0.0.1:1',
+              apiKey: 'fixture',
+              models: [
+                {
+                  id: 'offline',
+                  name: 'Offline',
+                  contextWindow: 32000,
+                  maxTokens: 1000,
+                },
+              ],
+            },
+          },
+        }),
+      );
       const nodeArgs: string[] = [];
       if (missingSharp) {
         const hook = join(directory, 'missing-sharp.mjs');

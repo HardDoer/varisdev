@@ -907,7 +907,13 @@ async function main() {
   await key('Escape');
   await waitFor(() => document.getElementById('factory-column').hidden);
   browser.setContentSize(1100, 760);
-  await evaluate(() => window.pidev.setZoom(1.5));
+  await menu();
+  await evaluate(() => {
+    const zoom = document.getElementById('app-zoom');
+    zoom.value = '1.5';
+    zoom.dispatchEvent(new Event('change'));
+  });
+  await key('Escape');
   await settle();
   await menu();
   await evaluate(() => {
@@ -940,6 +946,8 @@ async function main() {
     (await browser.webContents.capturePage()).toPNG(),
   );
   const beforeReset = await evaluate(layoutState);
+  assert.equal(beforeReset.zoom, 1.5);
+  assert.equal(beforeReset.savedZoom, '1.5');
   assert.ok(
     beforeReset.sizes.every(Boolean),
     'Hidden panels retain stale inline dimensions before reset',

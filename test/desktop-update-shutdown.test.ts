@@ -241,6 +241,7 @@ async function desktopLifecycle(
     },
     terminals: {dispose: () => {}},
     accounts: {dispose: async () => {}},
+    agentHistoryMaintenance: undefined,
     requests: {disconnect: () => {}},
     console: {error: (...args: unknown[]) => errors.push(args)},
     hub: {
@@ -262,7 +263,13 @@ async function desktopLifecycle(
     app,
     window,
     exited,
-    closingSessions,
+    waitForSessionClose: async () => {
+      await Promise.race([closingSessions.promise, exited.promise]);
+      if (!sessionCloses)
+        throw new Error('Desktop exited before session shutdown started.', {
+          cause: errors[0]?.[1],
+        });
+    },
     finishSessions,
     updates,
     errors,
@@ -329,7 +336,7 @@ for (const outcome of ['success', 'failure'] as const)
           result.value?.phase,
           outcome === 'success' ? 'ready' : 'error',
         );
-        await desktop.closingSessions.promise;
+        await desktop.waitForSessionClose();
         await assert.rejects(stat(update.lock), {code: 'ENOENT'});
         const closingUpdates = desktop.updates.slice(beforeQuit);
         assert.equal(
@@ -367,7 +374,7 @@ void test(
     const desktop = await desktopLifecycle(update.runtime, error);
     t.after(() => desktop.finishSessions.resolve());
     desktop.app.quit();
-    await desktop.closingSessions.promise;
+    await desktop.waitForSessionClose();
     desktop.finishSessions.resolve();
     await desktop.exited.promise;
     assert.equal(desktop.updateUnsubscribes(), 1);
@@ -412,7 +419,7 @@ void test(
     update.finishInstall.resolve();
     assert.equal((await installing).ok, true);
     assert.equal((await secondInstall).ok, true);
-    await desktop.closingSessions.promise;
+    await desktop.waitForSessionClose();
     assert.equal(desktop.didExit(), false);
     desktop.finishSessions.resolve();
     await desktop.exited.promise;

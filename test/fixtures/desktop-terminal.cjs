@@ -329,20 +329,16 @@ app
         window.pidev.setZoom(${zoom});
         document.getElementById('terminal-sessions').style.height = '${terminalHeight}px';
       `);
-      // Let the application's ResizeObserver and scheduled fit finish.
-      await evaluate(
-        'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)))',
-      );
-      const bounds = await evaluate(`(() => {
+      // The renderer applies the PTY resize after earlier output has rendered.
+      const bounds = await until(`(() => {
         const host = document.getElementById('terminal-sessions').getBoundingClientRect();
         const screen = document.querySelector('.project-terminal .xterm-screen').getBoundingClientRect();
-        return {host: host.toJSON(), screen: screen.toJSON()};
+        return Math.abs(window.innerWidth - ${width / zoom}) < 2 &&
+          Math.abs(host.height - ${terminalHeight}) < 1 &&
+          screen.width > 0 && screen.height > 0 &&
+          screen.bottom <= host.bottom && screen.right <= host.right &&
+          {screen: screen.toJSON()};
       })()`);
-      assert.ok(
-        bounds.screen.bottom <= bounds.host.bottom &&
-          bounds.screen.right <= bounds.host.right,
-        `Terminal rows must fit after resize to ${terminalHeight}px at ${zoom}: ${JSON.stringify(bounds)}`,
-      );
       await evaluate(`
         window.fixtureTerminal.scrollToTop();
         new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve)));
@@ -427,11 +423,8 @@ app
       await evaluate("document.activeElement.getAttribute('data-terminal-id')"),
       'first',
     );
-    assert.equal(
-      await evaluate(
-        "document.querySelector('.project-terminal:not([hidden])').textContent.includes('bottom-visible')",
-      ),
-      true,
+    await until(
+      "document.querySelector('.project-terminal:not([hidden])').textContent.includes('bottom-visible')",
     );
     await evaluate(
       "document.querySelector('#terminal-tabs [role=tab]').dispatchEvent(new KeyboardEvent('keydown', {key:'End', bubbles:true}))",
@@ -835,7 +828,32 @@ app
     assert.deepEqual(calls, ['first']);
     await until(
       "document.querySelector('.project-terminal:not([hidden])').textContent.includes('bottom-visible')",
-    );
+    ).catch(async error => {
+      const restored = await evaluate(`(() => {
+        const view = document.querySelector('.project-terminal:not([hidden])');
+        const terminal = window.fixtureTerminals[0];
+        const buffer = terminal.buffer.active;
+        return {
+          id: view.id, cols: terminal.cols, rows: terminal.rows,
+          text: view.querySelector('.xterm-rows').textContent,
+          viewportY: buffer.viewportY, baseY: buffer.baseY,
+          tail: Array.from({length: Math.min(8, buffer.length)}, (_, index) =>
+            buffer.getLine(Math.max(0, buffer.length - 8) + index).translateToString(true)
+          ),
+        };
+      })()`);
+      throw new Error(
+        `${error.message}; restored terminal: ${JSON.stringify(restored)}`,
+      );
+    });
+    if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+      writeFileSync(
+        join(
+          process.env.DESKTOP_UI_SCREENSHOT_DIR,
+          'terminal-after-reload.png',
+        ),
+        (await browser.webContents.capturePage()).toPNG(),
+      );
     report.cases.push(
       'Renderer reload restores existing terminal tabs and output without launching another shell',
     );

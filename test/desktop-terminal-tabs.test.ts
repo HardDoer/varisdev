@@ -1,5 +1,13 @@
 import assert from 'node:assert/strict';
-import {chmod, mkdir, mkdtemp, readFile, rm, writeFile} from 'node:fs/promises';
+import {
+  chmod,
+  mkdir,
+  mkdtemp,
+  readFile,
+  realpath,
+  rm,
+  writeFile,
+} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {test, type TestContext} from 'node:test';
@@ -233,7 +241,10 @@ void test('custom profiles preserve defaults and existing tabs through edits, mi
   assert.equal(restarted.get().defaultProfileId, custom.id);
   assert.equal(restartedPreferences.whatsNewSeen('1.2.3'), true);
   assert.equal(restartedPreferences.agentNoticeAcknowledged(), true);
-  assert.equal(restartedPreferences.folder('/unused'), directory);
+  assert.equal(
+    restartedPreferences.folder('/unused'),
+    await realpath(directory),
+  );
   const loader = ptyLoader();
   const terminals = new DesktopTerminals(() => {}, loader.load, {
     profiles: restarted,

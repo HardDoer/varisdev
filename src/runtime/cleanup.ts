@@ -256,6 +256,15 @@ export function macRuntimeProcesses(
   });
 }
 
+export async function inspectMacRuntimeProcesses(
+  pids?: readonly number[],
+): Promise<RuntimeProcess[]> {
+  const selection = pids ? ['-p', pids.join(','), '-ww'] : ['-Aww'];
+  const output = await inspect('/bin/ps', [...selection, '-o', 'pid=,comm=']);
+  const commands = await inspect('/bin/ps', [...selection, '-o', 'pid=,args=']);
+  return macRuntimeProcesses(output, commands);
+}
+
 export async function runtimeProcesses(): Promise<RuntimeProcess[]> {
   let rows: RuntimeProcess[];
   if (process.platform === 'linux') {
@@ -293,9 +302,7 @@ export async function runtimeProcesses(): Promise<RuntimeProcess[]> {
       ).replace(/^\uFEFF/, ''),
     );
   } else if (process.platform === 'darwin') {
-    const output = await inspect('/bin/ps', ['-Aww', '-o', 'pid=,comm=']);
-    const commands = await inspect('/bin/ps', ['-Aww', '-o', 'pid=,args=']);
-    rows = macRuntimeProcesses(output, commands);
+    rows = await inspectMacRuntimeProcesses();
   } else throw new Error('Runtime process inspection unsupported.');
   if (
     !Array.isArray(rows) ||

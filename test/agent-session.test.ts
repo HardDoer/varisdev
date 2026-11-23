@@ -971,8 +971,6 @@ void test(
               'agent_list',
               'agent_send',
               'agent_spawn',
-              'agent_status',
-              'agent_wait',
             ],
           );
           assert.ok(input.tools.some(tool => tool.function.name === 'read'));
@@ -1061,6 +1059,16 @@ void test(
             /Receiver handled the queued finding/,
           );
           reply(response, 'Receiver handled the second finding.');
+        } else if (name === 'Sender' && step === 7) {
+          // Resuming a finished peer automatically returns its result to the sender.
+          const delivered = JSON.stringify(
+            input.messages.findLast(message => message.role === 'user')
+              ?.content,
+          );
+          assert.ok(delivered.includes(receiver.id));
+          assert.match(delivered, /Receiver handled the second finding/);
+          assert.doesNotMatch(delivered, /Received the queued peer finding/);
+          reply(response, 'Sender confirmed the second finding.');
         } else {
           assert.fail(`Unexpected provider request ${name} ${step}`);
         }
@@ -1220,7 +1228,7 @@ void test(
       resumed.map(agent => agent.output),
       [
         'Receiver handled the second finding.',
-        'Sender sent the second finding.',
+        'Sender confirmed the second finding.',
       ],
     );
     assert.deepEqual(
@@ -1228,14 +1236,14 @@ void test(
       initial.map(agent => agent.sessionFile),
     );
     assert.equal(requests.Receiver.length, 5);
-    assert.equal(requests.Sender.length, 6);
+    assert.equal(requests.Sender.length, 7);
     assert.equal(
       await readFile(resumed[0].resultFile!, 'utf8'),
       'Receiver handled the second finding.',
     );
     assert.equal(
       await readFile(resumed[1].resultFile!, 'utf8'),
-      'Sender sent the second finding.',
+      'Sender confirmed the second finding.',
     );
     const transcript = await readFile(resumed[0].sessionFile!, 'utf8');
     const userMessages = transcript

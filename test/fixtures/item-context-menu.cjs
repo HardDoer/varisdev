@@ -157,6 +157,29 @@ async function settle() {
       ),
   );
 }
+async function resizeViewport(width, height, zoom) {
+  // The menu dismisses on resize, which can arrive after geometry changes.
+  await evaluate(
+    ({width, height, zoom}) => {
+      const resized = () => {
+        window.fixtureViewportReady =
+          Math.abs(window.innerWidth - width / zoom) <= 1 &&
+          Math.abs(window.innerHeight - height / zoom) <= 1 &&
+          window.pidev.getZoom() === zoom;
+        if (window.fixtureViewportReady)
+          window.removeEventListener('resize', resized);
+      };
+      resized();
+      if (!window.fixtureViewportReady)
+        window.addEventListener('resize', resized);
+    },
+    {width, height, zoom},
+  );
+  browser.setContentSize(width, height);
+  await evaluate(value => window.pidev.setZoom(value), zoom);
+  await waitFor(() => window.fixtureViewportReady);
+  await settle();
+}
 async function key(keyCode, modifiers = []) {
   keyCode =
     {ArrowDown: 'Down', ArrowUp: 'Up', Enter: 'Return'}[keyCode] || keyCode;
@@ -1312,9 +1335,8 @@ async function main() {
         ),
       );
       for (const theme of report.themes) {
-        browser.setContentSize(1500, 1000);
+        await resizeViewport(1500, 1000, 1);
         await evaluate(theme => {
-          window.pidev.setZoom(1);
           const picker = document.getElementById('factory-theme');
           picker.value = theme;
           picker.dispatchEvent(new window.Event('change', {bubbles: true}));
@@ -1331,9 +1353,7 @@ async function main() {
         await assertRenameFits();
         await capture(`${theme}-rename.png`);
         await click('#rename-workspace-cancel');
-        browser.setContentSize(1100, 760);
-        await evaluate(() => window.pidev.setZoom(1.5));
-        await settle();
+        await resizeViewport(1100, 760, 1.5);
         await openMenu();
         await act('rename-workspace');
         await assertRenameFits();

@@ -507,7 +507,10 @@ export function observeDashboardSession(
           error: undefined,
           response: text,
         });
-      } else userMessage = entry;
+      } else {
+        userMessage = entry;
+        state!.clearStartedPrompt();
+      }
       if (text || visuals.visualizations || visuals.visualizationErrors)
         state!.updateConversation({
           id: entry.id,

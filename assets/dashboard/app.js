@@ -250,6 +250,7 @@ const messageFields = [
   'finishedAt',
   'status',
   'streaming',
+  'pending',
   'error',
 ];
 
@@ -311,7 +312,11 @@ function parentHasWork(data) {
   return (
     ['running', 'compacting'].includes(data.session.status) ||
     sending.has(data.session.id) ||
-    Boolean(data.queue?.steering?.length || data.queue?.followUp?.length)
+    Boolean(
+      data.pendingPrompt ||
+      data.queue?.steering?.length ||
+      data.queue?.followUp?.length,
+    )
   );
 }
 function parentHasError(session) {
@@ -1522,6 +1527,8 @@ function scheduleConversationBottom() {
     // Offscreen messages can acquire their real height after scrolling.
     conversationScrollFrame = window.requestAnimationFrame(scroll);
   }
+  // Layout can move the scroll position before this pass sets a new target.
+  conversationScrollTop = undefined;
   conversationScrollFrame = window.requestAnimationFrame(scroll);
 }
 // Keep existing text nodes so selection and open tool details survive snapshots.
@@ -1659,7 +1666,12 @@ function renderConversation(snapshot) {
     selection &&
     !selection.isCollapsed &&
     $('conversation').contains(selection.anchorNode);
-  const messages = data.conversation || [];
+  let messages = data.conversation || [];
+  if (data.pendingPrompt)
+    messages = [
+      ...messages,
+      {...data.pendingPrompt, role: 'user', pending: true},
+    ];
   const messageKeys = new Set(messages.map(message => `${key}:${message.id}`));
   for (const [id, entry] of conversationNodes) {
     if (!messageKeys.has(id)) entry.visualizations.dispose();
@@ -1737,8 +1749,8 @@ function renderConversation(snapshot) {
               : 'No text output',
         );
       } else {
-        entry.streaming.hidden = !message.streaming;
-        text(entry.streaming, 'Streaming');
+        entry.streaming.hidden = !message.pending && !message.streaming;
+        text(entry.streaming, message.pending ? 'Sending…' : 'Streaming');
       }
       if (!previous || previous.text !== message.text) {
         if (tool)
@@ -1988,7 +2000,9 @@ function renderComposer(
   text($('abort-parent'), stopping.has(id) ? 'Stopping…' : 'Stop · Esc');
   $('send-prompt').disabled =
     !promptable || sending.has(id) || stopping.has(id) || closing;
-  const steering = ['running', 'queued'].includes(unit.status);
+  const steering =
+    ['running', 'queued'].includes(unit.status) ||
+    (parent && Boolean(data.pendingPrompt));
   text($('prompt-action'), steering ? 'Steer' : 'Message');
   text(
     $('send-prompt'),

@@ -47,6 +47,8 @@ When the workspace conversation finishes a run, VarisDev plays a completion soun
 
 Closing the window hides VarisDev in the system tray while work continues. Hover over its tray icon to see workspace names and their status, or right-click for **Open VarisDev** and **Quit VarisDev**. The tray menu also shows status for desktops without hover tooltips.
 
+In workspaces opened in VarisDev, a new prompt in the Main conversation shows **Sending…** while Pi prepares it. Messages sent during a run appear under **Steering** until the agent receives them.
+
 **Stop** stops the selected agent's current work; other agents continue. Open **Actions** beside the conversation title to cancel or remove an additional agent, or cancel all agents in the selected workspace. You can also right-click a workspace, agent, history entry, or the conversation title; the menu selects that item and supports keyboard navigation.
 
 Right-click a workspace tile and choose **Rename workspace**, or use **Actions → Rename workspace**. The name is saved with the conversation and restored when resumed.

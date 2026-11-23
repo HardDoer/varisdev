@@ -602,7 +602,9 @@ void test(
     await until(() => childStarted);
     await parent.abort();
     worker.resolve(response('saved idle result'));
-    await until(() => parent.state.snapshot().agents[0].status === 'completed');
+    await until(
+      () => parent.state.snapshot().agents[0]?.status === 'completed',
+    );
     const previousUse = parent.state.snapshot().agents[0].lastUsedAt;
     await delay(20);
     assert.equal(rootCalls, 0);

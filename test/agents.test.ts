@@ -1128,6 +1128,13 @@ void test('worker messaging identifies senders, validates recipients, and stays 
     'agent_templates',
     'agent_wait',
   ]);
+  assert.deepEqual(
+    [...sender.tools.values()]
+      .filter(tool => tool.exposure === 'deferred')
+      .map(tool => tool.name)
+      .sort(),
+    ['agent_status', 'agent_templates', 'agent_wait'],
+  );
   const listed = await execute(sender.tools, 'agent_list', {});
   const listing = listed.details as {selfId: string; agents: AgentRecord[]};
   assert.equal(listing.selfId, sender.id);

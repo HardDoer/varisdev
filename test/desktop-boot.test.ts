@@ -80,8 +80,13 @@ void test(
       JSON.stringify({id: 'boot', name: 'Boot theme', base: 'factory'}),
     );
     const reportPath = join(directory, 'report.json');
+    const home = join(directory, 'home');
+    await mkdir(home);
     const env: NodeJS.ProcessEnv = {
       ...process.env,
+      HOME: home,
+      USERPROFILE: home,
+      ZDOTDIR: home,
       VARISDEV_SETTINGS_DIR: agentDir,
       VARISDEV_DATA_DIR: join(directory, 'data'),
       PIDEV_DESKTOP_DATA_DIR: join(directory, 'profile'),
@@ -90,6 +95,7 @@ void test(
       PI_OFFLINE: '1',
     };
     delete env.ELECTRON_RUN_AS_NODE;
+    delete env.VARISDEV_INSTALL_ROOT;
     let launchError: unknown;
     try {
       await runRuntimeCommand(
@@ -110,6 +116,10 @@ void test(
       throw new Error(`Desktop boot failed during ${report.stage}`, {
         cause: launchError,
       });
-    assert.equal(report.cases.length, 2);
+    assert.equal(
+      report.cases.length,
+      2,
+      `Desktop exited during ${report.stage}`,
+    );
   },
 );

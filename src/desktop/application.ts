@@ -1066,7 +1066,7 @@ if (!primaryInstance) {
       }
       desktopReady = true;
       const {watchAgentHistory} = await import('../agents/retention.ts');
-      const {getAgentDir} = await import('@earendil-works/pi-coding-agent');
+      const {getAgentDir} = await import('../runtime/pi-config.ts');
       agentHistoryMaintenance = watchAgentHistory(
         getAgentDir(),
         async () => {},

@@ -15,6 +15,7 @@ import {test, type TestContext} from 'node:test';
 import {setTimeout as delay} from 'node:timers/promises';
 import {fileURLToPath, pathToFileURL} from 'node:url';
 import {promisify} from 'node:util';
+import {readLinuxProcess} from '../scripts/installer-process-registry.cjs';
 import type {SessionFeatures} from '../src/dashboard/features.ts';
 
 const execFile = promisify(execFileCallback);
@@ -51,6 +52,18 @@ async function readJSON(path: string) {
   return JSON.parse(await readFile(path, 'utf8'));
 }
 
+function desktopRunning(pid: number): boolean {
+  if (process.platform === 'linux' && readLinuxProcess(pid)?.state === 'Z')
+    return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') throw error;
+    return false;
+  }
+}
+
 async function setup(t: TestContext): Promise<Fixture> {
   // An installed package must already contain postinstall's compiled runtime.
   for (const path of [
@@ -73,16 +86,9 @@ async function setup(t: TestContext): Promise<Fixture> {
       /* No desktop started. */
     }
     if (pid) {
-      for (let count = 0; count < 50; count++) {
-        try {
-          process.kill(pid, 0);
-        } catch {
-          pid = undefined;
-          break;
-        }
+      for (let count = 0; count < 50 && desktopRunning(pid); count++)
         await delay(100);
-      }
-      if (pid) {
+      if (desktopRunning(pid)) {
         try {
           process.kill(pid, 'SIGKILL');
         } catch {
@@ -491,7 +497,9 @@ void test(
         flag,
       );
     }
-    const bundledDoctor = join(packageRoot, 'assets/skills/doctor/SKILL.md');
+    const bundledDoctor = await realpath(
+      join(packageRoot, 'assets/skills/doctor/SKILL.md'),
+    );
     await writeFile(
       join(fixture.agentDir, 'settings.json'),
       JSON.stringify({...settings, skills: [`-${bundledDoctor}`]}),
@@ -582,7 +590,7 @@ void test(
       `No desktop UI report. CLI output:\n${result.stdout}\n${result.stderr}\nDesktop log:\n${log}`,
     );
     assert.ifError(report.error);
-    process.kill(report.pid, 0);
+    assert.ok(desktopRunning(report.pid), 'The desktop is still running');
     assert.equal(report.visible, true);
     assert.equal(report.ready, 'complete');
     assert.equal(report.title, 'VarisDev');
@@ -603,16 +611,11 @@ void test(
       ),
     );
     await writeFile(fixture.closeFile, 'close');
-    let exited = false;
-    for (let count = 0; count < 100; count++) {
-      try {
-        process.kill(report.pid, 0);
-      } catch {
-        exited = true;
-        break;
-      }
+    for (let count = 0; count < 100 && desktopRunning(report.pid); count++)
       await delay(100);
-    }
-    assert.ok(exited, 'The fixture did not close its desktop process');
+    assert.ok(
+      !desktopRunning(report.pid),
+      'The fixture did not close its desktop process',
+    );
   },
 );

@@ -211,6 +211,7 @@ void test(
     const originalCwd = process.cwd();
     const originalPath = process.env.PATH;
     const originalDistro = process.env.WSL_DISTRO_NAME;
+    t.mock.property(process, 'platform', 'linux');
     t.after(() => {
       process.chdir(originalCwd);
       if (originalPath === undefined) delete process.env.PATH;

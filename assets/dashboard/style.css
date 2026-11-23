@@ -2181,6 +2181,32 @@ dialog::backdrop {
     max-height: 70px;
   }
 }
+@media (max-height: 560px) {
+  .inspector > .conversation-body {
+    padding-block: 12px;
+  }
+  .parent-controls:not(.editor-expanded) {
+    padding-block: 6px;
+  }
+  .parent-controls:not(.editor-expanded) textarea {
+    height: 72px;
+    min-height: 58px;
+    padding-block-start: 8px;
+  }
+  .parent-controls:not(.editor-expanded) .composer-actions {
+    margin-top: 6px;
+  }
+  .steering-messages {
+    max-height: 60px;
+    padding-block: 6px;
+  }
+  .steering-messages ol {
+    margin-top: 4px;
+  }
+  .steering-messages li {
+    margin-top: 0;
+  }
+}
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

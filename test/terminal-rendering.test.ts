@@ -51,11 +51,25 @@ void test('desktop terminal batches bursts, bounds history and orders exit event
   assert.equal(events.length, 1);
   assert.equal(events[0].data, 'x'.repeat(5000));
 
+  terminals.resize('burst', 96, 30);
   dataListener('before-snapshot');
+  terminals.resize('burst', 116, 32);
   const snapshot = await terminals.open('burst', cwd);
-  assert.equal(events.at(-1)?.data, 'before-snapshot');
+  assert.deepEqual(
+    events.slice(-3).map(event => [event.data, event.sizes]),
+    [
+      ['', [{offset: 0, cols: 96, rows: 30}]],
+      ['before-snapshot', undefined],
+      ['', [{offset: 0, cols: 116, rows: 32}]],
+    ],
+  );
   assert.equal(snapshot.sequence, events.at(-1)?.sequence);
   assert.ok(snapshot.data.endsWith('before-snapshot'));
+  assert.deepEqual(snapshot.sizes, [
+    {offset: 0, cols: 80, rows: 24},
+    {offset: 5000, cols: 96, rows: 30},
+    {offset: snapshot.data.length, cols: 116, rows: 32},
+  ]);
 
   const unicode = '🙂'.repeat(200_000);
   const beforeUnicode = events.length;
@@ -71,6 +85,7 @@ void test('desktop terminal batches bursts, bounds history and orders exit event
   const bounded = await terminals.open('burst', cwd);
   assert.ok(bounded.data.length <= 256 * 1024);
   assert.doesNotMatch(bounded.data.at(0) || '', /[\uDC00-\uDFFF]/);
+  assert.deepEqual(bounded.sizes, [{offset: 0, cols: 116, rows: 32}]);
 
   dataListener('last-output');
   exitListener({exitCode: 7});
@@ -201,9 +216,11 @@ class FakeTerminal {
   rows = 24;
   options: {disableStdin?: boolean} = {};
   writes: string[] = [];
+  writeSizes: Array<[number, number]> = [];
   callbacks: Array<() => void> = [];
   activeWrites = 0;
   peakWrites = 0;
+  scrollsToBottom = 0;
   resets = 0;
   disposed = false;
   inputDisposed = false;
@@ -217,8 +234,18 @@ class FakeTerminal {
   onData() {
     return {dispose: () => (this.inputDisposed = true)};
   }
+  scrollToBottom() {
+    assert.equal(this.activeWrites, 0);
+    this.scrollsToBottom++;
+  }
+  resize(cols: number, rows: number) {
+    assert.equal(this.activeWrites, 0);
+    this.cols = cols;
+    this.rows = rows;
+  }
   write(data: string, callback: () => void) {
     this.writes.push(data);
+    this.writeSizes.push([this.cols, this.rows]);
     this.activeWrites++;
     this.peakWrites = Math.max(this.peakWrites, this.activeWrites);
     this.callbacks.push(() => {
@@ -236,10 +263,6 @@ class FakeTerminal {
   completeWrite() {
     this.callbacks.shift()?.();
   }
-}
-
-class FakeFitAddon {
-  fit() {}
 }
 
 class FakeResizeObserver {
@@ -264,6 +287,8 @@ function rendererHarness(
       profileId?: string,
     ) => Promise<TerminalSnapshot>;
     closeTerminal?: (id: string) => Promise<void>;
+    fitSize?: {cols: number; rows: number};
+    resizeTerminal?: (id: string, cols: number, rows: number) => Promise<void>;
   } = {},
 ) {
   elements.clear();
@@ -287,7 +312,13 @@ function rendererHarness(
   let receive: (event: TerminalSnapshot) => void = () => {};
   const fakeWindow = {
     Terminal: FakeTerminal,
-    FitAddon: {FitAddon: FakeFitAddon},
+    FitAddon: {
+      FitAddon: class {
+        proposeDimensions() {
+          return options.fitSize;
+        }
+      },
+    },
     addEventListener() {},
     removeEventListener() {},
     getComputedStyle: () => ({
@@ -319,7 +350,7 @@ function rendererHarness(
         defaultProfileId: 'sh',
       }),
       closeTerminal: options.closeTerminal || (async () => {}),
-      resizeTerminal: async () => {},
+      resizeTerminal: options.resizeTerminal || (async () => {}),
       writeTerminal: async () => {},
       onTerminal(callback: (event: TerminalSnapshot) => void) {
         receive = callback;
@@ -475,6 +506,53 @@ function terminalSnapshot(
     data,
   };
 }
+
+void test('terminal renderer applies saved sizes before replaying output and resumes live output afterward', async () => {
+  const first = 'before resize\r\n';
+  const second = '\u001b[A\rafter resize';
+  const snapshot = {
+    ...terminalSnapshot('session', 'session', 3, first + second),
+    sizes: [
+      {offset: 0, cols: 96, rows: 30},
+      {offset: first.length, cols: 116, rows: 32},
+    ],
+  };
+  let fitRequests = 0;
+  const harness = rendererHarness(async () => snapshot, {
+    listTerminals: async () => [snapshot],
+    fitSize: {cols: 70, rows: 14},
+    resizeTerminal: async (id, cols, rows) => {
+      fitRequests++;
+      harness.emit(terminalSnapshot('session', id, 5, 'still at old size'));
+      harness.emit({
+        ...terminalSnapshot('session', id, 6),
+        sizes: [{offset: 0, cols, rows}],
+      });
+      harness.emit(terminalSnapshot('session', id, 7, 'after fit'));
+    },
+  });
+  await Promise.resolve();
+  await Promise.resolve();
+  const terminal = FakeTerminal.instances[0];
+  harness.flushFrames();
+  harness.emit(terminalSnapshot('session', 'session', 4, 'during replay; '));
+  harness.drain(terminal);
+  assert.equal(fitRequests, 1);
+  assert.equal(terminal.scrollsToBottom, 1);
+  assert.deepEqual(terminal.writes, [
+    first,
+    second,
+    'during replay; still at old size',
+    'after fit',
+  ]);
+  assert.deepEqual(terminal.writeSizes, [
+    [96, 30],
+    [116, 32],
+    [116, 32],
+    [70, 14],
+  ]);
+  harness.controls.dispose();
+});
 
 void test('terminal renderer keeps pending creations with their workspace and retains other tabs on close', async () => {
   let workspace = 'session';

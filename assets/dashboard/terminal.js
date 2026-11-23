@@ -55,16 +55,29 @@ export function createTerminalTabs(api, selectedSession) {
     if (
       !selected ||
       !entry?.ready ||
+      entry.replay ||
       !$('terminal-panel').getClientRects().length
     )
       return;
-    entry.fit.fit();
-    const size = `${entry.terminal.cols}:${entry.terminal.rows}`;
+    const dimensions = entry.fit.proposeDimensions();
+    if (
+      !dimensions ||
+      !Number.isInteger(dimensions.cols) ||
+      !Number.isInteger(dimensions.rows)
+    )
+      return;
+    const size = `${dimensions.cols}:${dimensions.rows}`;
     if (entry.size === size) return;
     entry.size = size;
+    if (!entry.sizeUpdates || entry.exitCode !== undefined)
+      appendOutput(entry, dimensions);
+    if (entry.exitCode !== undefined) return;
     void api
-      .resizeTerminal(id, entry.terminal.cols, entry.terminal.rows)
-      .catch(error => failure(error, id, entry));
+      .resizeTerminal(id, dimensions.cols, dimensions.rows)
+      .catch(error => {
+        if (entry.size === size) entry.size = undefined;
+        failure(error, id, entry);
+      });
   }
   function requestFit() {
     if (disposed || fitFrame !== undefined) return;
@@ -79,13 +92,23 @@ export function createTerminalTabs(api, selectedSession) {
   function truncateOutput(entry) {
     const tail = [];
     let remaining = OUTPUT_RETAIN_LIMIT;
+    let sizes = 0;
+    let index = entry.output.length - 1;
     for (
-      let index = entry.output.length - 1;
-      index >= entry.outputIndex && remaining;
+      ;
+      index >= entry.outputIndex &&
+      remaining &&
+      sizes < PENDING_EVENT_LIMIT - 1;
       index--
     ) {
+      const packet = entry.output[index];
+      if (typeof packet !== 'string') {
+        tail.push(packet);
+        sizes++;
+        continue;
+      }
       const start = index === entry.outputIndex ? entry.outputOffset : 0;
-      const value = entry.output[index].slice(start);
+      const value = packet.slice(start);
       let kept = value;
       if (value.length > remaining) {
         let start = value.length - remaining;
@@ -95,8 +118,17 @@ export function createTerminalTabs(api, selectedSession) {
       tail.push(kept);
       remaining -= kept.length;
     }
-    tail.reverse();
-    entry.output = [OUTPUT_TRUNCATED, ...tail];
+    tail.push(OUTPUT_TRUNCATED);
+    for (; index >= entry.outputIndex; index--) {
+      const packet = entry.output[index];
+      if (typeof packet !== 'string') {
+        tail.push(packet);
+        sizes++;
+        break;
+      }
+    }
+    entry.output = tail.reverse();
+    entry.outputSizes = sizes;
     entry.outputIndex = 0;
     entry.outputOffset = 0;
     entry.outputLength =
@@ -108,6 +140,14 @@ export function createTerminalTabs(api, selectedSession) {
     let remaining = OUTPUT_WRITE_SIZE;
     while (entry.outputIndex < entry.output.length && remaining) {
       const value = entry.output[entry.outputIndex];
+      if (typeof value !== 'string') {
+        // Finish earlier writes before changing the parser's dimensions.
+        if (values.length) break;
+        entry.terminal.resize(value.cols, value.rows);
+        entry.outputSizes--;
+        entry.outputIndex++;
+        continue;
+      }
       const available = value.length - entry.outputOffset;
       let length = Math.min(available, remaining);
       if (
@@ -137,6 +177,30 @@ export function createTerminalTabs(api, selectedSession) {
     }
     return values.join('');
   }
+  function takeReplay(entry) {
+    const replay = entry.replay;
+    let size = replay.sizes[replay.nextSize];
+    while (size && size.offset === replay.offset) {
+      entry.terminal.resize(size.cols, size.rows);
+      size = replay.sizes[++replay.nextSize];
+    }
+    if (replay.notice) {
+      replay.notice = false;
+      return OUTPUT_TRUNCATED;
+    }
+    const limit = size?.offset ?? replay.data.length;
+    let end = Math.min(replay.offset + OUTPUT_WRITE_SIZE, limit);
+    if (end < limit && startsInsideSurrogatePair(replay.data, end)) end--;
+    const data = replay.data.slice(replay.offset, end);
+    replay.offset = end;
+    if (!data) {
+      entry.replay = undefined;
+      entry.terminal.scrollToBottom();
+      requestFit();
+      requestOutput(entry);
+    }
+    return data;
+  }
   function requestOutput(entry) {
     if (
       disposed ||
@@ -145,7 +209,7 @@ export function createTerminalTabs(api, selectedSession) {
       entry.writing ||
       entry.outputFrame !== undefined ||
       sessions.get(entry.id) !== entry ||
-      !entry.outputLength
+      (!entry.replay && entry.outputIndex === entry.output.length)
     )
       return;
     entry.outputFrame = window.requestAnimationFrame(() => {
@@ -157,11 +221,11 @@ export function createTerminalTabs(api, selectedSession) {
         sessions.get(entry.id) !== entry
       )
         return;
-      if (entry.resetOutput) {
+      if (!entry.replay && entry.resetOutput) {
         entry.resetOutput = false;
         entry.terminal.reset();
       }
-      const data = takeOutput(entry);
+      const data = entry.replay ? takeReplay(entry) : takeOutput(entry);
       if (!data) return;
       entry.writing = true;
       entry.terminal.write(data, () => {
@@ -173,16 +237,23 @@ export function createTerminalTabs(api, selectedSession) {
   function appendOutput(entry, data) {
     if (!data || disposed || sessions.get(entry.id) !== entry) return;
     entry.output.push(data);
-    entry.outputLength += data.length;
-    if (entry.outputLength > OUTPUT_BACKLOG_LIMIT) truncateOutput(entry);
+    if (typeof data === 'string') entry.outputLength += data.length;
+    else entry.outputSizes++;
+    if (
+      entry.outputLength > OUTPUT_BACKLOG_LIMIT ||
+      entry.outputSizes > PENDING_EVENT_LIMIT
+    )
+      truncateOutput(entry);
     requestOutput(entry);
   }
   function markExited(entry, exitCode) {
     if (entry.exitCode !== undefined) return;
     entry.exitCode = exitCode;
+    entry.size = undefined;
     appendOutput(entry, `\r\n[Shell exited with code ${exitCode}]\r\n`);
     entry.terminal.options.disableStdin = true;
     renderTabs();
+    requestFit();
   }
   function queuePending(entry, event) {
     let pendingEvent = event;
@@ -201,6 +272,7 @@ export function createTerminalTabs(api, selectedSession) {
     ) {
       const removed = entry.pending.shift();
       entry.pendingLength -= removed.data?.length || 0;
+      if (removed.sizes?.length) entry.pendingSize = removed;
       entry.pendingTruncated = true;
     }
   }
@@ -227,6 +299,7 @@ export function createTerminalTabs(api, selectedSession) {
     )
       return;
     entry.sequence = event.sequence;
+    for (const size of event.sizes || []) appendOutput(entry, size);
     appendOutput(entry, event.data);
     if (event.exitCode !== undefined) markExited(entry, event.exitCode);
   }
@@ -288,6 +361,8 @@ export function createTerminalTabs(api, selectedSession) {
       outputIndex: 0,
       outputOffset: 0,
       outputLength: 0,
+      outputSizes: 0,
+      sizeUpdates: Boolean(initial.sizes),
       writing: false,
     };
     sessions.set(id, entry);
@@ -298,11 +373,22 @@ export function createTerminalTabs(api, selectedSession) {
           .writeTerminal(id, data.slice(offset, offset + 64 * 1024))
           .catch(error => failure(error, id, entry));
     });
-    if (pending?.pendingTruncated) {
-      entry.resetOutput = true;
-      appendOutput(entry, OUTPUT_TRUNCATED);
+    if (initial.sizes?.length) {
+      entry.replay = {
+        data: initial.data,
+        sizes: initial.sizes,
+        offset: 0,
+        nextSize: 0,
+        notice: pending?.pendingTruncated,
+      };
+    } else {
+      if (pending?.pendingTruncated) {
+        entry.resetOutput = true;
+        appendOutput(entry, OUTPUT_TRUNCATED);
+      }
+      appendOutput(entry, initial.data);
     }
-    appendOutput(entry, initial.data);
+    if (pending?.pendingSize) receive(pending.pendingSize);
     for (const event of entry.pending) receive(event);
     entry.pending = [];
     if (initial.exitCode !== undefined) markExited(entry, initial.exitCode);

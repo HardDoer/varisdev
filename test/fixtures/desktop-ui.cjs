@@ -1568,6 +1568,8 @@ async function startupProjectTrustLayouts(name, sizes) {
 }
 
 async function focusRenderer() {
+  // Don't disturb a focused control (or its transient suggestions) between inputs.
+  if (await evaluate(() => document.hasFocus())) return;
   // Window focus alone does not activate an inactive application on macOS.
   app.focus({steal: true});
   window.focus();
@@ -1589,7 +1591,9 @@ async function pointerPoint(selector, scroll = false) {
       for (let frame = 0; frame < 20; frame++) {
         await new Promise(resolve => requestAnimationFrame(resolve));
         if (!element?.checkVisibility())
-          throw new Error(`Pointer target is hidden: ${selector}`);
+          throw new Error(
+            `Pointer target is hidden: ${selector} (document focused: ${document.hasFocus()}, active control: ${document.activeElement?.id || document.activeElement?.tagName})`,
+          );
         const rect = element.getBoundingClientRect();
         const geometry = JSON.stringify(rect.toJSON());
         stable = geometry === previous ? stable + 1 : 0;
@@ -5580,6 +5584,66 @@ async function main() {
   );
 
   await run(
+    'Main shows its submitted prompt while waiting for Pi',
+    async () => {
+      const workspace = hub.sessions[0];
+      workspace.session.status = 'idle';
+      await publish();
+      const prompt = 'Review the changes in the current workspace.';
+      await evaluate(value => {
+        const editor = document.getElementById('parent-prompt');
+        editor.value = value;
+        editor.dispatchEvent(new Event('input', {bubbles: true}));
+        document.getElementById('prompt-form').requestSubmit();
+      }, prompt);
+      await until(
+        () => document.getElementById('parent-prompt').value === '',
+        'The desktop did not acknowledge the submitted prompt',
+      );
+      assert.ok(
+        calls.some(
+          call => call.method === 'prompt' && call.request.prompt === prompt,
+        ),
+      );
+      workspace.pendingPrompt = {id: 'pending-prompt-1', at, text: prompt};
+      await publish();
+      const visible = () =>
+        evaluate(value => {
+          const rows = [
+            ...document.querySelectorAll('#conversation li.user'),
+          ].filter(
+            row =>
+              row.querySelector('.conversation-text').textContent === value,
+          );
+          return {
+            count: rows.length,
+            label:
+              rows[0]?.querySelector('.conversation-streaming:not([hidden])')
+                ?.textContent ?? null,
+          };
+        }, prompt);
+      assert.deepEqual(await visible(), {count: 1, label: 'Sending…'});
+      assert.equal(
+        await evaluate(() => document.getElementById('abort-parent').disabled),
+        false,
+      );
+      if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+        await screenshot('pending-prompt');
+
+      delete workspace.pendingPrompt;
+      workspace.session.status = 'running';
+      workspace.conversation.push({
+        id: 'delivered-prompt',
+        at,
+        role: 'user',
+        text: prompt,
+      });
+      await publish();
+      assert.deepEqual(await visible(), {count: 1, label: null});
+    },
+  );
+
+  await run(
     'switching parents and restarting restores drafts and cursors; submitting clears recovery',
     async () => {
       await evaluate(() => {
@@ -6106,19 +6170,21 @@ async function main() {
         at,
         text: `Message ${index}\n${'Readable history line\n'.repeat(4)}`,
       }));
-      await publish();
-      await evaluate(() => {
+      const atConversationBottom = () => {
         const panel = document.getElementById('panel-conversation');
-        panel.scrollTop = panel.scrollHeight;
-        document.getElementById('follow-conversation').checked = true;
-      });
+        return panel.scrollHeight - panel.clientHeight - panel.scrollTop < 4;
+      };
+      await publish();
+      await until(
+        atConversationBottom,
+        'Initial history did not follow the bottom',
+      );
       hub.sessions[0].conversation.at(-1).text += 'Live addition\n'.repeat(8);
       await publish();
-      const bottomGap = await evaluate(() => {
-        const panel = document.getElementById('panel-conversation');
-        return panel.scrollHeight - panel.clientHeight - panel.scrollTop;
-      });
-      assert.ok(bottomGap < 4, `Follow left ${bottomGap}px below the viewport`);
+      await until(
+        atConversationBottom,
+        'Follow did not reach the streamed output',
+      );
       assert.equal(
         await evaluate(() => {
           const panel = document
@@ -8111,7 +8177,13 @@ async function main() {
           '/skill:repository-12',
         );
       }
+      await focusRenderer();
       await draft('/');
+      assert.equal(
+        (await selectedSuggestion()).visible,
+        true,
+        'Bare slash opens suggestions before interacting with the list',
+      );
       await evaluate(() => {
         const list = document.getElementById('command-suggestions');
         list.scrollTop = list.scrollHeight;
@@ -14385,6 +14457,11 @@ async function main() {
           'Submission did not finish',
         );
       }
+      await until(
+        () =>
+          document.querySelectorAll('#steering-message-list pre').length === 2,
+        'Both queued steering messages did not appear',
+      );
       assert.deepEqual(
         await evaluate(() =>
           [...document.querySelectorAll('#steering-message-list pre')].map(

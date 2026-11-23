@@ -7,6 +7,15 @@ export interface DesktopWhatsNewState {
 
 const releases = new Map<string, readonly string[]>([
   [
+    '3.0.3',
+    [
+      'Updated Pi to 1.6.0.',
+      'New prompts appear in the Main conversation while Pi prepares to send them.',
+      'Fixed conversation scrolling and composer controls in compact layouts.',
+      'Terminal tabs restore output correctly after a window resize and reload.',
+    ],
+  ],
+  [
     '3.0.2',
     [
       'Doctor checks setup, extensions, instructions, permissions, and session usage, with approval before repairs.',

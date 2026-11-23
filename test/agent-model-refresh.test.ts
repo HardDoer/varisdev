@@ -104,7 +104,14 @@ void test(
     const serverErrors: unknown[] = [];
     const firstRequest = Promise.withResolvers<void>();
     const releaseFirstResponse = Promise.withResolvers<void>();
+    const releaseWorkers = Promise.withResolvers<void>();
     const createdModels: string[] = [];
+    const completedWorkers: Array<{
+      id: string;
+      name: string;
+      status: 'completed';
+      output: string;
+    }> = [];
     const server = createServer(async (request, response) => {
       try {
         let body = '';
@@ -163,6 +170,10 @@ void test(
           const transcript = JSON.stringify(input.messages);
           assert.match(transcript, /Agent model .*gpt-5\.6-sol.*not allowed/);
           assert.match(transcript, /Allowed models: .*gpt-6\.1-sol/);
+          // Keep automatic result delivery separate from the policy checks.
+          releaseWorkers.resolve();
+          reply(response, 'Policy checks completed.');
+        } else if (step === 6) {
           reply(response, 'Policy refresh observed.');
         } else {
           throw new Error(`Unexpected provider request ${step}.`);
@@ -176,6 +187,7 @@ void test(
     const sessions: AgentSession[] = [];
     t.after(async () => {
       releaseFirstResponse.resolve();
+      releaseWorkers.resolve();
       try {
         for (const session of sessions) session.dispose();
       } finally {
@@ -241,10 +253,17 @@ void test(
         pi => {
           registerAgentTools(pi, async options => {
             createdModels.push(`${options.model.provider}/${options.model.id}`);
+            completedWorkers.push({
+              id: options.id,
+              name: options.name,
+              status: 'completed',
+              output: 'Stub worker completed.',
+            });
             const worker: AgentWorker = {
               sessionFile: join(root, 'stub-session.jsonl'),
               resultFile: join(root, 'stub-result.txt'),
               async run() {
+                await releaseWorkers.promise;
                 return 'Stub worker completed.';
               },
               async steer() {
@@ -280,24 +299,37 @@ void test(
     assert.deepEqual(serverErrors, []);
     assert.equal(
       requests.length,
-      5,
-      'Only the natural tool continuations call the model',
+      6,
+      'Only the natural tool continuations and one automatic result delivery call the model',
     );
     const originalPrompts = requests[0].messages.filter(
       message => message.role === 'user',
     );
     assert.equal(originalPrompts.length, 1);
-    for (const request of requests) {
+    for (const request of requests.slice(0, 5)) {
       assert.deepEqual(
         request.messages.filter(message => message.role === 'user'),
         originalPrompts,
         'Refreshing harness tool definitions must not inject user prompts',
       );
     }
-    assert.equal(
-      session.messages.some(message => message.role === 'custom'),
-      false,
-      'Policy refresh must not inject custom chat messages',
+    const resultContent = [
+      {type: 'text', text: JSON.stringify({agents: completedWorkers})},
+    ];
+    assert.deepEqual(
+      requests[5].messages.filter(message => message.role === 'user'),
+      [...originalPrompts, {role: 'user', content: resultContent}],
+      'The result continuation must add only the completed workers envelope',
+    );
+    assert.deepEqual(
+      session.messages
+        .filter(message => message.role === 'custom')
+        .map(message => ({
+          customType: message.customType,
+          content: message.content,
+        })),
+      [{customType: 'varisdev.agent-results', content: resultContent}],
+      'Only one batched worker result, not policy refresh messages, may enter chat',
     );
     assert.deepEqual(createdModels, [updatedModel, initialModel]);
     assert.equal(session.getLastAssistantText(), 'Policy refresh observed.');

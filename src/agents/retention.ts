@@ -14,7 +14,10 @@ import {
 import {join, resolve} from 'node:path';
 import {setImmediate as yieldTurn} from 'node:timers/promises';
 import lockfile from 'proper-lockfile';
-import {readToolSettings, subscribeToolSettings} from '../tools/settings.ts';
+import {
+  readToolSettings,
+  subscribeToolSettings,
+} from '../tools/settings-store.ts';
 import {
   agentLastUsed,
   agentStorageId as storageId,
@@ -509,7 +512,7 @@ export function watchAgentHistory(
       void run();
     }, agentRetentionIntervalMs);
     timer.unref();
-    const unsubscribe = subscribeToolSettings(() => {
+    const unsubscribe = subscribeToolSettings(agentDir, () => {
       void run();
     });
     const settingsFile = join(agentDir, 'varisdev', 'tool-settings.json');

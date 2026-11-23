@@ -305,7 +305,8 @@ void test('OAuth selection, browser links, device codes and manual prompts use S
 });
 
 void test('OAuth login persists one installation ID across simultaneous accounts, retries and recreation', async t => {
-  const {accounts, runtime, agentDir, states} = await fixture(t);
+  const {accounts, runtime, agentDir, authPath, existing, states} =
+    await fixture(t);
   const settingsPath = join(agentDir, 'settings.json');
   await writeFile(settingsPath, JSON.stringify({theme: 'light'}));
   t.mock.method(globalThis, 'fetch', async () => {
@@ -332,9 +333,6 @@ void test('OAuth login persists one installation ID across simultaneous accounts
       /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/i,
     );
     assert.equal(options!.getDeviceId!(), id);
-    const settings = JSON.parse(await readFile(settingsPath, 'utf8'));
-    assert.equal(settings.deviceId, id, 'ID must be saved before login starts');
-    assert.equal(settings.theme, 'light');
     observed.push(id);
     await ready;
     throw new Error('Retry sign-in');
@@ -348,16 +346,33 @@ void test('OAuth login persists one installation ID across simultaneous accounts
     });
   const simultaneous = recreate();
   t.after(() => simultaneous.dispose());
-  accounts.start('openai', 'oauth');
-  simultaneous.start('openai', 'oauth');
-  await waitFor(() => observed.length === 2);
-  assert.equal(observed[0], observed[1]);
-  assert.throws(() => accounts.start('openai', 'oauth'), /Finish or cancel/);
-  finish();
+  try {
+    accounts.start('openai', 'oauth');
+    simultaneous.start('openai', 'oauth');
+    await waitFor(
+      () =>
+        observed.length === 2 ||
+        !accounts.snapshot().attempt ||
+        !simultaneous.snapshot().attempt,
+    );
+    assert.equal(accounts.snapshot().error, undefined);
+    assert.equal(simultaneous.snapshot().error, undefined);
+    assert.equal(observed.length, 2);
+    assert.equal(observed[0], observed[1]);
+    assert.throws(() => accounts.start('openai', 'oauth'), /Finish or cancel/);
+  } finally {
+    finish();
+  }
   await waitFor(
     () => !accounts.snapshot().attempt && !simultaneous.snapshot().attempt,
   );
   assert.equal(accounts.snapshot().error, 'Retry sign-in');
+  assert.equal(simultaneous.snapshot().error, 'Retry sign-in');
+  // Pi queues the write; DesktopAccounts flushes it when the login settles.
+  assert.deepEqual(JSON.parse(await readFile(settingsPath, 'utf8')), {
+    theme: 'light',
+    deviceId: observed[0],
+  });
   accounts.start('openai', 'oauth');
   await waitFor(() => !accounts.snapshot().attempt);
   assert.equal(observed.length, 3);
@@ -372,6 +387,7 @@ void test('OAuth login persists one installation ID across simultaneous accounts
     JSON.parse(await readFile(settingsPath, 'utf8')).deviceId,
     observed[0],
   );
+  assert.deepEqual(JSON.parse(await readFile(authPath, 'utf8')), existing);
   assert.doesNotMatch(JSON.stringify(states), /unrelated-credential/);
 });
 

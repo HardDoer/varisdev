@@ -6,6 +6,8 @@ import {resolveUserShell, shellEnvironment} from '../runtime/environment.mjs';
 import {DesktopTerminalProfiles} from './terminal-profiles.ts';
 
 const HISTORY_LIMIT = 256 * 1024;
+const HISTORY_SIZE_LIMIT = 1024;
+const INITIAL_SIZE = {cols: 80, rows: 24};
 const OUTPUT_BATCH_LIMIT = 256 * 1024;
 const OUTPUT_BATCH_DELAY = 8;
 
@@ -26,6 +28,12 @@ function boundedTail(value: string, limit: number): string {
 
 type PtyModule = typeof import('@lydell/node-pty');
 
+interface TerminalSize {
+  offset: number;
+  cols: number;
+  rows: number;
+}
+
 export interface TerminalSnapshot {
   sessionId: string;
   workspaceId: string;
@@ -34,6 +42,7 @@ export interface TerminalSnapshot {
   generation: string;
   sequence: number;
   data: string;
+  sizes?: TerminalSize[];
   exitCode?: number;
 }
 
@@ -48,6 +57,8 @@ interface TerminalSession {
   exitCode?: number;
   history: string[];
   historyLength: number;
+  historyStart: number;
+  sizes: TerminalSize[];
   pending: string[];
   pendingLength: number;
   flushTimer?: NodeJS.Timeout;
@@ -103,21 +114,18 @@ export class DesktopTerminals {
       generation: entry.generation,
       sequence: entry.sequence,
       data: entry.history.join(''),
+      sizes: entry.sizes.map(size => ({
+        ...size,
+        offset: Math.max(0, size.offset - entry.historyStart),
+      })),
       ...(entry.exitCode === undefined ? {} : {exitCode: entry.exitCode}),
     };
   }
 
-  private appendHistory(entry: TerminalSession, data: string): void {
-    if (data.length >= HISTORY_LIMIT) {
-      const tail = boundedTail(data, HISTORY_LIMIT);
-      entry.history = [tail];
-      entry.historyLength = tail.length;
-      return;
-    }
-    entry.history.push(data);
-    entry.historyLength += data.length;
-    while (entry.historyLength > HISTORY_LIMIT) {
-      const excess = entry.historyLength - HISTORY_LIMIT;
+  private trimHistory(entry: TerminalSession, maxLength: number): void {
+    const previousLength = entry.historyLength;
+    while (entry.historyLength > maxLength) {
+      const excess = entry.historyLength - maxLength;
       const first = entry.history[0];
       if (first.length <= excess) {
         entry.history.shift();
@@ -130,6 +138,43 @@ export class DesktopTerminals {
         entry.historyLength -= removed;
       }
     }
+    entry.historyStart += previousLength - entry.historyLength;
+    while (
+      entry.sizes.length > 1 &&
+      entry.sizes[1].offset <= entry.historyStart
+    )
+      entry.sizes.shift();
+  }
+
+  private appendHistory(entry: TerminalSession, data: string): void {
+    if (data.length >= HISTORY_LIMIT) {
+      const tail = boundedTail(data, HISTORY_LIMIT);
+      entry.historyStart += entry.historyLength + data.length - tail.length;
+      entry.history = [tail];
+      entry.historyLength = tail.length;
+      entry.sizes = [entry.sizes.at(-1)!];
+      return;
+    }
+    entry.history.push(data);
+    entry.historyLength += data.length;
+    this.trimHistory(entry, HISTORY_LIMIT);
+  }
+
+  private publish(
+    entry: TerminalSession,
+    data: string,
+    details: Pick<TerminalSnapshot, 'sizes' | 'exitCode'> = {},
+  ): void {
+    this.send({
+      sessionId: entry.sessionId,
+      workspaceId: entry.workspaceId,
+      profileId: entry.profileId,
+      title: entry.title,
+      generation: entry.generation,
+      sequence: ++entry.sequence,
+      data,
+      ...details,
+    });
   }
 
   private flush(entry: TerminalSession): void {
@@ -143,16 +188,7 @@ export class DesktopTerminals {
     for (let offset = 0; offset < data.length;) {
       let end = Math.min(offset + OUTPUT_BATCH_LIMIT, data.length);
       if (startsInsideSurrogatePair(data, end)) end--;
-      entry.sequence++;
-      this.send({
-        sessionId: entry.sessionId,
-        workspaceId: entry.workspaceId,
-        profileId: entry.profileId,
-        title: entry.title,
-        generation: entry.generation,
-        sequence: entry.sequence,
-        data: data.slice(offset, end),
-      });
+      this.publish(entry, data.slice(offset, end));
       offset = end;
     }
   }
@@ -310,8 +346,7 @@ export class DesktopTerminals {
       cwd,
       env,
       name: 'xterm-256color',
-      cols: 80,
-      rows: 24,
+      ...INITIAL_SIZE,
     });
     if (this.disposed || startup.cancelled) {
       pty.kill();
@@ -327,6 +362,8 @@ export class DesktopTerminals {
       sequence: 0,
       history: [],
       historyLength: 0,
+      historyStart: 0,
+      sizes: [{...INITIAL_SIZE, offset: 0}],
       pending: [],
       pendingLength: 0,
     };
@@ -335,18 +372,8 @@ export class DesktopTerminals {
     entry.exitSubscription = pty.onExit(({exitCode}) => {
       if (this.sessions.get(sessionId) !== entry) return;
       this.flush(entry);
-      entry.sequence++;
       entry.exitCode = exitCode;
-      this.send({
-        sessionId: entry.sessionId,
-        workspaceId: entry.workspaceId,
-        profileId: entry.profileId,
-        title: entry.title,
-        generation: entry.generation,
-        sequence: entry.sequence,
-        data: '',
-        exitCode,
-      });
+      this.publish(entry, '', {exitCode});
       entry.dataSubscription?.dispose();
       entry.exitSubscription?.dispose();
       entry.dataSubscription = undefined;
@@ -378,7 +405,17 @@ export class DesktopTerminals {
     )
       throw new Error('Invalid terminal dimensions.');
     const entry = this.sessions.get(sessionId);
-    if (entry && entry.exitCode === undefined) entry.pty.resize(cols, rows);
+    if (!entry || entry.exitCode !== undefined) return;
+    const previous = entry.sizes.at(-1)!;
+    if (previous.cols === cols && previous.rows === rows) return;
+    // Send bytes received at the old size before publishing the resize.
+    this.flush(entry);
+    entry.pty.resize(cols, rows);
+    const offset = entry.historyStart + entry.historyLength;
+    entry.sizes.push({offset, cols, rows});
+    if (entry.sizes.length > HISTORY_SIZE_LIMIT)
+      this.trimHistory(entry, offset - entry.sizes[1].offset);
+    this.publish(entry, '', {sizes: [{offset: 0, cols, rows}]});
   }
 
   closeWorkspace(workspaceId: string): void {

@@ -15,6 +15,7 @@ let tray;
 let menu;
 let tooltip;
 let closedSessions = 0;
+let closedAgentHistory = 0;
 let releaseSessions;
 let quitting = false;
 
@@ -133,6 +134,11 @@ async function main() {
     runtime: {waitForUpdate: async () => {}},
     terminals: {dispose: () => {}},
     accounts: {dispose: async () => {}},
+    agentHistoryMaintenance: {
+      close: async () => {
+        closedAgentHistory++;
+      },
+    },
     requests: {disconnect: () => {}},
     attachedSessionId: undefined,
   };
@@ -183,6 +189,7 @@ async function main() {
   assert.equal(tray.isDestroyed(), true);
   assert.equal(window.isDestroyed(), false);
   assert.equal(closedSessions, 1);
+  assert.equal(closedAgentHistory, 1);
   assert.equal(events.listenerCount('change'), 0);
   report.cases.push(
     'tray quit waits for session cleanup and releases its resources',

@@ -1,6 +1,7 @@
 import {
   getPackageDir,
   type AgentSession,
+  type MarkdownTransformer,
 } from '@earendil-works/pi-coding-agent';
 import {
   Container,
@@ -31,6 +32,7 @@ interface InteractiveModeAdapter {
   session: AgentSession;
   sessionManager: AgentSession['sessionManager'];
   settingsManager: AgentSession['settingsManager'];
+  mermaidMarkdownTransformer?: MarkdownTransformer;
   chatContainer: Container;
   ui: TUI;
   handleSessionCommand(): void;
@@ -250,9 +252,18 @@ async function showShippedView(
   method: 'handleSessionCommand' | 'handleChangelogCommand',
 ): Promise<void> {
   const InteractiveMode = await interactiveMode();
+  const mermaid =
+    method === 'handleChangelogCommand'
+      ? await internal<{
+          createMermaidMarkdownTransformer(options: {
+            getMode: AgentSession['settingsManager']['getMermaidRenderingMode'];
+            theme: NativeTheme;
+          }): MarkdownTransformer;
+        }>('modes/interactive/components/mermaid.js')
+      : undefined;
   await context.ui.native<void>(
     title,
-    (screen, _theme, _keybindings, done) => {
+    (screen, theme, _keybindings, done) => {
       const output = new Container();
       const adapter = Object.create(
         InteractiveMode.prototype,
@@ -261,6 +272,13 @@ async function showShippedView(
         session: context.session,
         sessionManager: context.session.sessionManager,
         settingsManager: context.session.settingsManager,
+        ...(mermaid && {
+          mermaidMarkdownTransformer: mermaid.createMermaidMarkdownTransformer({
+            getMode: () =>
+              context.session.settingsManager.getMermaidRenderingMode(),
+            theme,
+          }),
+        }),
         chatContainer: output,
         ui: screen,
       }))

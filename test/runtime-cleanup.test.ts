@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import {spawn} from 'node:child_process';
+import {spawn, type ChildProcess} from 'node:child_process';
 import {once} from 'node:events';
 import fs, {
   copyFile,
@@ -21,6 +21,7 @@ import {pathToFileURL} from 'node:url';
 import {
   cleanupRuntimeGenerations,
   containsRuntimePath,
+  inspectMacRuntimeProcesses,
   macRuntimeProcesses,
   runtimeProcesses,
   type RuntimeProcess,
@@ -1283,6 +1284,26 @@ void test('Linux inspection tolerates inaccessible unrelated sandboxes and fails
   });
 });
 
+async function fixtureProcessSnapshot(
+  child?: ChildProcess,
+): Promise<RuntimeProcess[]> {
+  // An open VarisDev desktop intentionally defers global cleanup even when
+  // its current launcher config points elsewhere. Inspect just the live test
+  // processes on macOS, using the same ps output and parser as production.
+  const snapshot =
+    process.platform === 'darwin'
+      ? await inspectMacRuntimeProcesses(
+          child?.pid === undefined ? [process.pid] : [process.pid, child.pid],
+        )
+      : await runtimeProcesses();
+  if (child?.exitCode === null && child.signalCode === null)
+    assert.ok(
+      snapshot.some(row => row.pid === child.pid),
+      'Missing live fixture process',
+    );
+  return snapshot;
+}
+
 void test(
   'POSIX npm symlink launches retain dynamically imported runtimes until exit',
   {skip: process.platform === 'win32'},
@@ -1335,7 +1356,7 @@ void test(
           reject(new Error('Symlink launcher exited before readiness.'));
         });
       });
-      const snapshot = await runtimeProcesses();
+      const snapshot = await fixtureProcessSnapshot(child);
       const observed = snapshot.find(row => row.pid === child.pid);
       assert.ok(observed);
       if (process.platform === 'linux')
@@ -1366,7 +1387,7 @@ void test(
     await cleanupRuntimeGenerations({
       ...f.options,
       installRoot,
-      processes: runtimeProcesses,
+      processes: fixtureProcessSnapshot,
     });
     assert.equal(await exists(old.root), false);
   },
@@ -1426,9 +1447,10 @@ for (const generationAlias of [false, true]) {
         reject(new Error('Aliased bootstrap exited before readiness.'));
       });
     });
+    const snapshot = await fixtureProcessSnapshot(child);
     await cleanupRuntimeGenerations({
       ...f.options,
-      processes: runtimeProcesses,
+      processes: async () => snapshot,
     });
     assert.equal(await exists(old.root), true);
     assert.equal(await exists(unused.root), true);
@@ -1446,9 +1468,10 @@ for (const generationAlias of [false, true]) {
             alias,
             process.platform === 'win32' ? 'junction' : 'dir',
           );
+        const snapshot = await fixtureProcessSnapshot(child);
         await cleanupRuntimeGenerations({
           ...f.options,
-          processes: runtimeProcesses,
+          processes: async () => snapshot,
         });
         assert.equal(await exists(old.root), true);
         assert.equal(await exists(unused.root), true);
@@ -1461,7 +1484,7 @@ for (const generationAlias of [false, true]) {
     await once(child, 'close');
     await cleanupRuntimeGenerations({
       ...f.options,
-      processes: runtimeProcesses,
+      processes: () => fixtureProcessSnapshot(child),
     });
     assert.equal(await exists(old.root), false);
   });
@@ -1516,9 +1539,10 @@ void test(
           reject(new Error('npm alias exited before readiness.'));
         });
       });
+      const snapshot = await fixtureProcessSnapshot(child);
       await cleanupRuntimeGenerations({
         ...f.options,
-        processes: runtimeProcesses,
+        processes: async () => snapshot,
       });
       assert.equal(await exists(old.root), true);
       const pid = child.pid!;
@@ -1537,9 +1561,10 @@ void test(
         if (state !== 'original') {
           await rm(alias);
           if (state === 'retargeted') await symlink(foreign, alias);
+          const snapshot = await fixtureProcessSnapshot(child);
           await cleanupRuntimeGenerations({
             ...f.options,
-            processes: runtimeProcesses,
+            processes: async () => snapshot,
           });
           assert.equal(await exists(old.root), true);
         }
@@ -1552,7 +1577,7 @@ void test(
     }
     await cleanupRuntimeGenerations({
       ...f.options,
-      processes: runtimeProcesses,
+      processes: fixtureProcessSnapshot,
     });
     assert.equal(await exists(old.root), false);
   },
@@ -1620,9 +1645,10 @@ void test('ordinary foreign Node programs allow cleanup while they remain alive'
   });
   await once(child.stdout, 'data');
   try {
+    const snapshot = await fixtureProcessSnapshot(child);
     await cleanupRuntimeGenerations({
       ...f.options,
-      processes: runtimeProcesses,
+      processes: async () => snapshot,
     });
     assert.equal(await exists(old.root), false);
   } finally {
@@ -1689,8 +1715,7 @@ for (const relative of [false, true]) {
             reject(new Error('Bootstrap exited before readiness.'));
           });
         });
-        const snapshot = await runtimeProcesses();
-        assert.ok(snapshot.some(row => row.pid === child.pid));
+        const snapshot = await fixtureProcessSnapshot(child);
         await cleanupRuntimeGenerations({
           ...f.options,
           processes: async () => snapshot,
@@ -1707,7 +1732,7 @@ for (const relative of [false, true]) {
       }
       await cleanupRuntimeGenerations({
         ...f.options,
-        processes: runtimeProcesses,
+        processes: () => fixtureProcessSnapshot(child),
       });
       assert.equal(await exists(old.root), false);
     },
@@ -1733,7 +1758,7 @@ void test('host process inspection protects an older runtime and permits cleanup
     }
   });
   await once(child.stdout, 'data');
-  const snapshot = await runtimeProcesses();
+  const snapshot = await fixtureProcessSnapshot(child);
   assert.ok(
     snapshot.some(
       row =>
@@ -1760,6 +1785,12 @@ void test('host process inspection protects an older runtime and permits cleanup
   );
   // A base installation's Linux probe must not count its own short-lived
   // inspector as another opaque launcher of that installation.
-  await base.cleanupRuntimeGenerations({...f.options, processes: undefined});
+  await base.cleanupRuntimeGenerations({
+    ...f.options,
+    processes:
+      process.platform === 'darwin'
+        ? () => fixtureProcessSnapshot(child)
+        : undefined,
+  });
   assert.equal(await exists(old.root), false);
 });

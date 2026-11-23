@@ -1,6 +1,7 @@
 import {isDeepStrictEqual} from 'node:util';
 import {
   ConversationState,
+  publicText,
   type ConversationMessage,
   type ConversationSnapshot,
 } from '../conversation.ts';
@@ -60,8 +61,11 @@ export interface DashboardAgent extends AgentRecord, ConversationSnapshot {
 
 export type {ConversationMessage} from '../conversation.ts';
 
+type PendingPrompt = Pick<ConversationMessage, 'id' | 'text' | 'at'>;
+
 export interface DashboardSnapshot {
   session: DashboardSession;
+  pendingPrompt?: PendingPrompt;
   agents: DashboardAgent[];
   totalAgents: number;
   events: DashboardEvent[];
@@ -132,6 +136,8 @@ export class DashboardState {
   private readonly events: DashboardEvent[] = [];
   private readonly changes: UnitChange[] = [];
   private readonly conversation = new ConversationState();
+  private pendingPrompt?: {message: PendingPrompt; started: boolean};
+  private promptSequence = 0;
   private queue: DashboardSnapshot['queue'];
   private readonly usage = new ModelUsageTracker();
   private previousAgents = new Map<string, DashboardAgent>();
@@ -181,6 +187,35 @@ export class DashboardState {
     this.session.updatedAt = new Date().toISOString();
     if (this.batchDepth) this.notificationPending = true;
     else this.notify();
+  }
+
+  showPendingPrompt(text: string) {
+    const pending = {
+      message: {
+        id: `pending-prompt-${++this.promptSequence}`,
+        text: preview(publicText(text)),
+        at: new Date().toISOString(),
+      },
+      started: false,
+    };
+    this.pendingPrompt = pending;
+    this.changed();
+    return {
+      started: () => {
+        pending.started = true;
+      },
+      clear: () => {
+        if (this.pendingPrompt !== pending) return;
+        this.pendingPrompt = undefined;
+        this.changed();
+      },
+    };
+  }
+
+  clearStartedPrompt(): void {
+    if (!this.pendingPrompt?.started) return;
+    this.pendingPrompt = undefined;
+    this.changed();
   }
 
   /** Invalidate delivery state changed by a separately owned backend view. */
@@ -441,6 +476,7 @@ export class DashboardState {
         usage: agent.usage ? copyModelUsage(agent.usage) : undefined,
       })),
       totalAgents: this.totalAgents,
+      pendingPrompt: this.pendingPrompt && {...this.pendingPrompt.message},
       events: this.events.map(event => ({
         ...event,
         details: {...event.details},

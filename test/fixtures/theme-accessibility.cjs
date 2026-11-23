@@ -1,7 +1,6 @@
 /* global process, __dirname, Buffer */
 const {mkdirSync, writeFileSync} = require('node:fs');
 const {join} = require('node:path');
-const {setTimeout: delay} = require('node:timers/promises');
 const {app, BrowserWindow, nativeImage} = require('electron');
 
 const [directory, reportPath, screenshotDirectory] = process.argv.slice(2);
@@ -26,6 +25,36 @@ function evaluate(method, argument) {
     `window.themeFixture[${JSON.stringify(method)}](${
       argument === undefined ? '' : JSON.stringify(argument)
     })`,
+  );
+}
+
+async function focusInputForAudit() {
+  const contents = browser.webContents;
+  // Attaching before sending the event prevents a fast keyup from being missed.
+  await contents.executeJavaScript(`
+    window.themeFixture.tabReleased = new Promise(resolve => {
+      const finish = handled => {
+        window.removeEventListener('keyup', onKeyUp, true);
+        window.clearTimeout(timer);
+        resolve(handled);
+      };
+      const onKeyUp = event => {
+        if (event.isTrusted && event.key === 'Tab') finish(true);
+      };
+      window.addEventListener('keyup', onKeyUp, true);
+      const timer = window.setTimeout(() => finish(false), 2500);
+    });
+    void 0;
+  `);
+  contents.focus();
+  contents.sendInputEvent({type: 'keyDown', keyCode: 'Tab'});
+  contents.sendInputEvent({type: 'keyUp', keyCode: 'Tab'});
+  if (!(await contents.executeJavaScript('window.themeFixture.tabReleased')))
+    throw new Error('Renderer did not receive the trusted Tab keyup');
+  if (!(await evaluate('focusTarget')))
+    throw new Error('Focus probe could not focus the input');
+  await contents.executeJavaScript(
+    'new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve())))',
   );
 }
 
@@ -155,12 +184,7 @@ async function main() {
         x: Math.round(target.x),
         y: Math.round(target.y),
       });
-      browser.webContents.focus();
-      browser.webContents.sendInputEvent({type: 'keyDown', keyCode: 'Tab'});
-      browser.webContents.sendInputEvent({type: 'keyUp', keyCode: 'Tab'});
-      await delay(10);
-      await evaluate('focusTarget');
-      await delay(20);
+      await focusInputForAudit();
       try {
         image = await browser.webContents.capturePage();
         const screenshotPath = join(screenshotDirectory, `${theme.id}.png`);

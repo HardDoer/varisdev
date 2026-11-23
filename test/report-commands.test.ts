@@ -3,6 +3,7 @@ import {test, type TestContext} from 'node:test';
 import {
   ExtensionSelectorComponent,
   type AgentSession,
+  type MarkdownTransformer,
 } from '@earendil-works/pi-coding-agent';
 import {DesktopExtensionUI} from '../src/dashboard/extension-ui.ts';
 import {
@@ -201,23 +202,26 @@ void test('session cancellation disposes and cancels the hosted Pi operation', a
   assert.equal(f.ui.snapshot().dialogs.length, 0);
 });
 
-void test('changelog uses Pi Markdown parsing and terminal rendering', async t => {
+void test('changelog renders in the desktop terminal with the active session’s Markdown transforms', async t => {
   const f = fixture(t);
+  const transform: MarkdownTransformer = (markdown, context) =>
+    context.messageType === 'changelog'
+      ? `${markdown}\n\n**Desktop changelog marker**`
+      : markdown;
   const session = {
-    settingsManager: {getCodeBlockIndent: () => '  '},
+    settingsManager: {
+      getCodeBlockIndent: () => '  ',
+      getMermaidRenderingMode: () => 'off',
+    },
+    extensionRunner: {getMarkdownTransformers: () => [transform]},
   } as unknown as AgentSession;
   const pending = runReportCommand('changelog', '', {
     ...f.context,
     session,
   });
-  await waitFor(
-    () =>
-      /https:\/\/github\.com\/earendil-works\/pi\/(?:issues|pull)\//.test(
-        f.ui.snapshot().dialogs[0]?.terminal?.output ?? '',
-      ),
-    10_000,
-  );
+  await waitFor(() => f.ui.snapshot().dialogs.length > 0, 10_000);
   const output = f.ui.snapshot().dialogs[0].terminal!.output;
+  assert.match(output, /Desktop changelog marker/);
   assert.match(
     output,
     /https:\/\/github\.com\/earendil-works\/pi\/(?:issues|pull)\//,

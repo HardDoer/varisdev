@@ -1239,11 +1239,28 @@ void test(
           const requestCount = requests.length;
           const initialPrompt =
             'independent-parent: initial request before credentials resolve.';
+          const received: Array<{pending?: string; delivered: boolean}> = [];
+          const unsubscribe = cancelled.state.subscribe(() => {
+            const view = cancelled.state.deliverySnapshot();
+            received.push({
+              pending: view.pendingPrompt?.text,
+              delivered: view.conversation.some(
+                message =>
+                  message.role === 'user' && message.text === initialPrompt,
+              ),
+            });
+          });
+          cancellation.after(unsubscribe);
           const prompting = cancelled.prompt(initialPrompt);
           await waitFor(
             () => credentials.checks.length > 0,
             'SDK prompt waits for credentials',
           );
+          assert.equal(
+            cancelled.state.snapshot().pendingPrompt?.text,
+            initialPrompt,
+          );
+          assert.deepEqual(cancelled.state.snapshot().conversation, []);
           if (action === 'steer') {
             await cancelled.prompt(
               'independent-parent: first correction during preflight.',
@@ -1260,8 +1277,17 @@ void test(
               followUp: [],
             });
             assert.equal(requests.length, requestCount);
+            assert.equal(
+              cancelled.state.snapshot().pendingPrompt?.text,
+              initialPrompt,
+            );
             credentials.release();
             await prompting;
+            assert.equal(cancelled.state.snapshot().pendingPrompt, undefined);
+            assert.ok(received.some(view => view.delivered));
+            assert.ok(
+              received.every(view => !(view.pending && view.delivered)),
+            );
             assert.equal(
               requests.length,
               requestCount + 1,
@@ -1292,6 +1318,7 @@ void test(
           credentials.release();
           await delay(10);
           const cancelledSnapshot = cancelled.state.snapshot();
+          assert.equal(cancelledSnapshot.pendingPrompt, undefined);
           assert.deepEqual(cancelledSnapshot.conversation, []);
           assert.equal(
             requests.length,
@@ -1657,6 +1684,44 @@ void test(
         },
       }),
     );
+    await t.test(
+      'standalone startup waits for provider registration to publish model availability',
+      async startup => {
+        const registrationRefresh = Promise.withResolvers<void>();
+        const refresh = ModelRuntime.prototype.refresh;
+        const heldRuntimes = new Set<ModelRuntime>();
+        startup.mock.method(
+          ModelRuntime.prototype,
+          'refresh',
+          function (
+            this: ModelRuntime,
+            options?: Parameters<ModelRuntime['refresh']>[0],
+          ) {
+            if (!heldRuntimes.size) {
+              // Pi starts a background refresh when registering its llama provider.
+              heldRuntimes.add(this);
+              return registrationRefresh.promise.then(() =>
+                refresh.call(this, options),
+              );
+            }
+            if (heldRuntimes.has(this)) {
+              // The superseded services refresh returns without publishing.
+              setImmediate(registrationRefresh.resolve);
+              return Promise.resolve({aborted: false, errors: new Map()});
+            }
+            return refresh.call(this, options);
+          },
+        );
+        const starting = await createDashboardParent({cwd: otherCwd});
+        parents.push(starting);
+        assert.equal(
+          starting.state.snapshot().session.model,
+          `${providerId}/dashboard-model`,
+        );
+        await starting.close();
+      },
+    );
+
     const standalone = await createDashboardParent({
       cwd: otherCwd,
       name: 'Standalone desktop parent',

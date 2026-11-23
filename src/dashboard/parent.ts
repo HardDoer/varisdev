@@ -192,6 +192,16 @@ export async function createDashboardParent(
     signal.throwIfAborted();
     return auth;
   };
+  // Pi starts background refreshes when providers register. One of them can
+  // supersede the awaited services refresh before it publishes availability.
+  const refresh = modelRuntime.refresh;
+  const startupRefreshes: Promise<unknown>[] = [];
+  modelRuntime.refresh = options => {
+    const pending = refresh.call(modelRuntime, options);
+    // The caller still gets the original result; observe background rejections.
+    startupRefreshes.push(pending.catch(() => {}));
+    return pending;
+  };
   const services = await createAgentSessionServices({
     cwd: request.cwd,
     agentDir,
@@ -273,10 +283,25 @@ export async function createDashboardParent(
       }),
       contextScope,
     ),
-  }).catch(error => {
-    ui.dispose();
-    throw error;
-  });
+  })
+    .then(async services => {
+      if (inherited) {
+        const providers = registerParentModelProviders(
+          inherited.modelRegistry,
+          modelRuntime,
+        );
+        if (providers.length) await modelRuntime.refresh({allowNetwork: false});
+      }
+      await Promise.all(startupRefreshes);
+      return services;
+    })
+    .catch(error => {
+      ui.dispose();
+      throw error;
+    })
+    .finally(() => {
+      modelRuntime.refresh = refresh;
+    });
   services.resourceLoader = configuration.resourceLoader(
     services.resourceLoader,
   );
@@ -284,13 +309,6 @@ export async function createDashboardParent(
   // Resource deduplication applies to discovery; the session retains its settings.
   services.settingsManager = settingsManager;
   for (const diagnostic of services.diagnostics) report(diagnostic.message);
-  if (inherited) {
-    const providers = registerParentModelProviders(
-      inherited.modelRegistry,
-      modelRuntime,
-    );
-    if (providers.length) await modelRuntime.refresh({allowNetwork: false});
-  }
   const startupModel = startup?.model
     ? modelRuntime.getModel(startup.model.provider, startup.model.id)
     : undefined;
@@ -745,6 +763,15 @@ export async function createDashboardParent(
         countsAsRun: !local,
       };
       activePrompts.add(running);
+      const pendingPrompt =
+        !local &&
+        !extension &&
+        !parseAgentMention(text) &&
+        !steering &&
+        !session.isStreaming &&
+        !session.isCompacting
+          ? state!.showPendingPrompt(text)
+          : undefined;
       running.operation = Promise.resolve()
         .then(async () => {
           if (running.cancelled) return;
@@ -793,11 +820,10 @@ export async function createDashboardParent(
                     streamingBehavior: 'steer',
                     images,
                     preflightResult: disposition => {
-                      if (
-                        disposition === 'started' &&
-                        running.cancelled &&
-                        !aborting
-                      ) {
+                      const started = disposition === 'started';
+                      if (started) pendingPrompt?.started();
+                      else pendingPrompt?.clear();
+                      if (started && running.cancelled && !aborting) {
                         rewindCancelledPreflight = true;
                         aborting = stop().catch(() => {});
                       }
@@ -832,7 +858,10 @@ export async function createDashboardParent(
             extensionPrompts.delete(running);
           }
         })
-        .finally(() => activePrompts.delete(running));
+        .finally(() => {
+          pendingPrompt?.clear();
+          activePrompts.delete(running);
+        });
       await running.operation;
     },
     abort,
