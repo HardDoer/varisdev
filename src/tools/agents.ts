@@ -846,14 +846,16 @@ export function registerAgentTools(
         (maxConcurrentAgents === 1
           ? 'Additional agents are disabled: the single slot is reserved for the main conversation. '
           : `Maximum ${maxConcurrentAgents} concurrent agents including the main conversation (${maxConcurrentAgents - 1} background agent${maxConcurrentAgents === 2 ? '' : 's'}); others queue. `) +
-        'Results are delivered automatically to this conversation; continue other work without polling. ' +
+        'Results and errors return automatically to this conversation. Continue any independent work. ' +
+        'If you need the results to proceed, end your response without another tool call. VarisDev will wait and resume you. ' +
+        'Do not use bash sleep, poll for status, or call agent_wait to wait for results. ' +
         'An explicit configuration model is pinned and overrides the model argument and Agent settings. ' +
         (allowedModels === null
           ? 'Inheriting configurations accept any model from the current model registry. '
           : allowedModels.length === 0
             ? 'No models enabled for inheriting configurations; configure Menu → Agent settings first. '
             : 'Inheriting configurations use models allowed by Menu → Agent settings. ') +
-        'Agents share files in cwd. Use agent_inbox for messages.',
+        'Agents share files in cwd. Use agent_inbox for explicit agent messages.',
       promptSnippet:
         'Start a background agent with its own conversation and return its ID immediately.',
       parameters: {
