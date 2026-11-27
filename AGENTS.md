@@ -12,6 +12,7 @@
 - Follow semantic versioning (`MAJOR.MINOR.PATCH`): increment `PATCH` for compatible bug fixes and small changes, `MINOR` for compatible new features, and `MAJOR` for incompatible changes. Use the highest required level in the set and reset lower components to zero.
 - Complete all code and documentation edits, resolve review findings, and pass required checks before bumping the version. Commit the completed changes so the working tree is clean, then run `npm version` as the final change in the set. The version tag must include the entire set of changes.
 - Use `npm version <patch|minor|major>` to update `package.json` and `package-lock.json` together and create the version commit and Git tag. Keep `git-tag-version` enabled; never use `--no-git-tag-version` or set `git-tag-version=false`. Never edit lockfiles manually.
+- After `npm version` succeeds, push the branch and its new version tag to the remote together.
 
 # Verification
 

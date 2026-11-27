@@ -6,6 +6,7 @@ export interface DesktopWhatsNewState {
 }
 
 const releases = new Map<string, readonly string[]>([
+  ['3.0.5', ['Clearer instructions for agents waiting on delegated work.']],
   ['3.0.4', ['Clearer instructions for agents waiting on delegated work.']],
   [
     '3.0.3',
