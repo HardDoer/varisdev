@@ -1,4 +1,5 @@
 import {spawn, type ChildProcess} from 'node:child_process';
+import type {ImageContent} from '@earendil-works/pi-ai';
 import {createRequire} from 'node:module';
 import {join} from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -6,6 +7,7 @@ import type {DashboardState} from '../dashboard/state.ts';
 import {
   agentCancellationId,
   agentSessionRequest,
+  promptRequest,
   type AgentSessionRequest,
   type AgentSessionResult,
   sessionConfiguration,
@@ -25,7 +27,7 @@ const require = createRequire(import.meta.url);
 const root = fileURLToPath(new URL('../../', import.meta.url));
 
 export interface FactoryControl {
-  prompt(text: string): void | Promise<void>;
+  prompt(text: string, images?: ImageContent[]): void | Promise<void>;
   abort(): StoppedMessages | Promise<StoppedMessages>;
   cancelAgent(agentId: string): void | Promise<void>;
   agentSession?(request: AgentSessionRequest): Promise<AgentSessionResult>;
@@ -162,16 +164,13 @@ export function createFactoryBridge(
       );
       return;
     }
-    if (
-      request.action === 'prompt' &&
-      (typeof request.input !== 'string' ||
-        !request.input.trim() ||
-        request.input.length > 64000)
-    ) {
-      reply(false, 'Prompt must contain 1 to 64000 characters.');
-      return;
-    }
     try {
+      if (request.action === 'prompt')
+        request.input = promptRequest(
+          typeof request.input === 'string'
+            ? {prompt: request.input}
+            : request.input,
+        );
       if (request.action === 'conversationImage')
         request.input = conversationImageInput(request.input);
       if (request.action === 'cancelAgent')
@@ -195,9 +194,10 @@ export function createFactoryBridge(
         if (attachment !== current)
           throw new Error('The attached workspace changed.');
         let value: unknown;
-        if (request.action === 'prompt')
-          await current.control.prompt((request.input as string).trim());
-        else if (request.action === 'cancelAgent')
+        if (request.action === 'prompt') {
+          const input = request.input as ReturnType<typeof promptRequest>;
+          await current.control.prompt(input.prompt, input.images);
+        } else if (request.action === 'cancelAgent')
           await current.control.cancelAgent(request.input as string);
         else if (request.action === 'agentSession') {
           if (!current.control.agentSession)

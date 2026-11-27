@@ -67,6 +67,6 @@ void test(
     }
     assert.ifError(report.fatal);
     assert.ifError(launchError);
-    assert.equal(report.cases.length, 4);
+    assert.equal(report.cases.length, 5);
   },
 );

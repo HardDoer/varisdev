@@ -177,6 +177,7 @@ void test(
     t.after(() => hub.close());
     const prompts: string[] = [];
     const operations: string[] = [];
+    const recoveredSteering = ['Recovered steering'];
     let settings = features();
     let release: (() => void) | undefined;
     let announce: (() => void) | undefined;
@@ -236,7 +237,7 @@ void test(
       async reload() {
         operations.push('reload');
       },
-      clearQueue: () => ({steering: ['Recovered steering'], followUp: []}),
+      clearQueue: () => ({steering: recoveredSteering.splice(0), followUp: []}),
       dispose() {
         operations.push('dispose');
       },

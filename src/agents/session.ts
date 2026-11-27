@@ -15,6 +15,7 @@ import {join} from 'node:path';
 import {registerProjectTools} from '../tools/index.ts';
 import {createBuiltinExtensions} from '../builtin-extensions.ts';
 import {createAppResourceFilter} from '../dashboard/resources.ts';
+import {clearSessionQueue} from '../dashboard/stopped-messages.ts';
 import {createWorkspaceConfiguration} from '../dashboard/workspace-config.ts';
 import type {AgentWorker} from './orchestrator.ts';
 import {registerParentModelProviders} from './model-runtime.ts';
@@ -285,7 +286,7 @@ export function sessionWorker(
     },
     clearQueue() {
       commandController?.abort();
-      return session.clearQueue();
+      return clearSessionQueue(session);
     },
     async abort() {
       commandController?.abort();
@@ -295,12 +296,12 @@ export function sessionWorker(
       session.abortBash();
       await Promise.all([session.abort(), compaction?.catch(() => {})]);
     },
-    async steer(message, starting) {
+    async steer(message, starting, images) {
       if (finishing && !starting) return false;
-      await session.steer(message);
+      await session.steer(message, images);
       return true;
     },
-    async run(message, signal, onActivity, onUsage, onConversation) {
+    async run(message, signal, onActivity, onUsage, onConversation, images) {
       signal.throwIfAborted();
       const parsed = parseSlashCommand(message);
       if (parsed && nativeCommand(parsed.name)) {
@@ -400,6 +401,7 @@ export function sessionWorker(
       let handled = false;
       try {
         await session.prompt(message, {
+          images,
           expandPromptTemplates: true,
           preflightResult: disposition => {
             handled = disposition === 'handled';

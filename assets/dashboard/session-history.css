@@ -8,6 +8,20 @@
   color: var(--text);
   box-shadow: 0 18px 70px #0009;
 }
+#session-history-dialog[open] {
+  display: flex;
+  flex-direction: column;
+}
+#session-history-dialog > :not(#session-history-list) {
+  flex: none;
+}
+#session-history-choose {
+  align-self: flex-start;
+  margin-top: 8px;
+}
+#session-history-status:not(:empty) {
+  margin-top: 8px;
+}
 #session-history-dialog::backdrop {
   background: #0008;
 }
@@ -21,6 +35,8 @@
 #session-history-list {
   display: grid;
   gap: 8px;
+  min-height: 0;
+  overflow: auto;
   padding: 0;
   list-style: none;
 }

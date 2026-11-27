@@ -31,7 +31,12 @@ void test('closing during the deferred startup UI import cancels tracked parent 
     throw new Error('The cancelled startup reached its parent factory.');
   });
   t.after(() => hub.close());
+  const changes: Array<true | undefined> = [];
+  hub.snapshot();
+  const unsubscribe = hub.subscribe(() => changes.push(hub.snapshot().opening));
+  t.after(unsubscribe);
   const opening = hub.startParent({cwd: process.cwd()});
+  assert.deepEqual(changes, [true]);
   const rejected = assert.rejects(opening, /abort|closed/i);
   assert.throws(() => hub.restartSnapshots(), /still starting/);
   assert.deepEqual(hub.workStates(), []);
@@ -43,6 +48,7 @@ void test('closing during the deferred startup UI import cancels tracked parent 
   await Promise.all([closing, rejected]);
   assert.equal(factoryCalls, 0);
   assert.deepEqual(hub.snapshot().sessions, []);
+  assert.equal(hub.snapshot().opening, undefined);
   assert.equal(hub.snapshot().startup, undefined);
   await assert.rejects(hub.startParent({cwd: process.cwd()}), /closed/);
 });

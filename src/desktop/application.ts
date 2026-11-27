@@ -1,4 +1,5 @@
 import '../runtime/settings-entry.mjs';
+import type {ImageContent} from '@earendil-works/pi-ai';
 import {environmentSettings} from '../runtime/environment.mjs';
 import {openBrowser} from '../runtime/browser.mjs';
 import {
@@ -192,6 +193,10 @@ const snapshotDelivery = new DesktopSnapshotDelivery(hub);
 let shuttingDown = false;
 let cleanupFinished = false;
 let restarting = false;
+let closeConfirmationReady = false;
+let closeConfirmationId = 0;
+let closeConfirmation:
+  {id: number; resolve: (accepted: boolean) => void} | undefined;
 let sessionOperations = 0;
 const closingSessions = new Set<string>();
 let updateTimer: NodeJS.Timeout | undefined;
@@ -220,8 +225,8 @@ const requests = new ExternalSessionRequests(
   () => !!process.connected,
 );
 const externalControl = {
-  prompt: (sessionId: string, prompt: string) =>
-    requests.request('prompt', sessionId, prompt),
+  prompt: (sessionId: string, prompt: string, images?: ImageContent[]) =>
+    requests.request('prompt', sessionId, images ? {prompt, images} : prompt),
   abort: (sessionId: string) =>
     requests.request<StoppedMessages>('abort', sessionId),
   agentSession: (sessionId: string, request: AgentSessionRequest) =>
@@ -247,7 +252,9 @@ function isLocalPage(url: string): boolean {
   }
 }
 
-function trusted(event: IpcMainInvokeEvent): boolean {
+function trusted(
+  event: Pick<IpcMainInvokeEvent, 'sender' | 'senderFrame'>,
+): boolean {
   return (
     !!mainWindow &&
     !mainWindow.isDestroyed() &&
@@ -336,6 +343,21 @@ async function openWorkspaceTerminal(
 }
 
 function installHandlers(): void {
+  ipcMain.on('varisdev:register-close-confirmation', event => {
+    if (trusted(event)) closeConfirmationReady = true;
+  });
+  ipcMain.on('varisdev:show-close-confirmation', (event, requestId) => {
+    if (
+      closeConfirmation &&
+      closeConfirmation.id === requestId &&
+      trusted(event)
+    )
+      showWindow();
+  });
+  handle('varisdev:answer-close-confirmation', (requestId, accepted) => {
+    if (closeConfirmation && closeConfirmation.id === requestId)
+      finishCloseConfirmation(accepted === true);
+  });
   handle('pidev:desktop-command', (action, input) =>
     desktopCommands.execute(action, input),
   );
@@ -613,6 +635,44 @@ function showWindow(): void {
   snapshotDelivery.refresh();
 }
 
+function finishCloseConfirmation(accepted: boolean): void {
+  const confirmation = closeConfirmation;
+  closeConfirmation = undefined;
+  confirmation?.resolve(accepted);
+}
+
+function resetCloseConfirmation(): void {
+  closeConfirmationReady = false;
+  finishCloseConfirmation(false);
+}
+
+function sendConfigurationClose(
+  channel:
+    'varisdev:confirm-close-configurations' | 'varisdev:closing-configurations',
+  id?: number,
+): boolean {
+  const window = mainWindow;
+  if (!window || window.isDestroyed() || window.webContents.isDestroyed())
+    return false;
+  try {
+    window.webContents.send(channel, id);
+    return true;
+  } catch (error) {
+    console.error('Could not reach the agent configurations editor:', error);
+    return false;
+  }
+}
+
+function confirmCloseConfigurations(): Promise<boolean> {
+  if (!closeConfirmationReady) return Promise.resolve(true);
+  const {promise, resolve} = Promise.withResolvers<boolean>();
+  const id = ++closeConfirmationId;
+  closeConfirmation = {id, resolve};
+  if (!sendConfigurationClose('varisdev:confirm-close-configurations', id))
+    finishCloseConfirmation(false);
+  return promise;
+}
+
 function installTray(): void {
   let tray: Tray | undefined;
   try {
@@ -668,10 +728,14 @@ async function createWindow(): Promise<void> {
   mainWindow.webContents.setWindowOpenHandler(() => ({action: 'deny'}));
   mainWindow.webContents.on(
     'did-start-navigation',
-    (_event, _url, _inPlace, isMainFrame) => {
-      if (isMainFrame) accounts.cancel(accounts.snapshot().attempt?.id);
+    (_event, _url, inPlace, isMainFrame) => {
+      if (!isMainFrame) return;
+      if (!inPlace) resetCloseConfirmation();
+      accounts.cancel(accounts.snapshot().attempt?.id);
     },
   );
+  mainWindow.webContents.on('render-process-gone', resetCloseConfirmation);
+  mainWindow.on('unresponsive', () => finishCloseConfirmation(false));
   mainWindow.webContents.on('will-navigate', (event, url) => {
     if (!isLocalPage(url)) event.preventDefault();
   });
@@ -689,34 +753,40 @@ async function createWindow(): Promise<void> {
   mainWindow.on('close', event => {
     if (cleanupFinished) return;
     event.preventDefault();
-    if (!shuttingDown && desktopTray?.isAvailable()) mainWindow!.hide();
+    if (shuttingDown || restarting || closeConfirmation) return;
+    if (desktopTray?.isAvailable()) mainWindow!.hide();
     else app.quit();
   });
   mainWindow.once('ready-to-show', showWindow);
   mainWindow.once('closed', () => {
+    resetCloseConfirmation();
     mainWindow = undefined;
   });
   await mainWindow.loadFile(fileURLToPath(pageUrl));
 }
 
 async function restartForUpdate(selectedSessionId?: unknown): Promise<void> {
-  const snapshot = hub.deliverySnapshot();
+  if (closeConfirmation) return;
   const selectedId =
     selectedSessionId === undefined
-      ? snapshot.selectedSessionId
+      ? hub.deliverySnapshot().selectedSessionId
       : id(selectedSessionId);
-  if (
-    selectedId !== undefined &&
-    !snapshot.sessions.some(item => item.session.id === selectedId)
-  )
-    throw new DashboardInputError('Choose a valid workspace.');
-  requireUpdateRestart(runtime.status(), snapshot, sessionOperations);
-  if (accounts.snapshot().attempt)
-    throw new Error('Finish or cancel account setup before restarting.');
+  function checkRestart() {
+    const snapshot = hub.deliverySnapshot();
+    const selected = snapshot.sessions.find(
+      item => item.session.id === selectedId,
+    );
+    if (selectedId !== undefined && !selected)
+      throw new DashboardInputError('Choose a valid workspace.');
+    requireUpdateRestart(runtime.status(), snapshot, sessionOperations);
+    if (accounts.snapshot().attempt)
+      throw new Error('Finish or cancel account setup before restarting.');
+    return selected;
+  }
+  checkRestart();
+  if (!(await confirmCloseConfigurations())) return;
+  const selected = checkRestart();
   restarting = true;
-  const selected = snapshot.sessions.find(
-    item => item.session.id === selectedId,
-  );
   const command = updateRestartCommand(
     installRoot,
     process.env.VARISDEV_NODE_EXECUTABLE,
@@ -789,7 +859,7 @@ async function restartForUpdate(selectedSessionId?: unknown): Promise<void> {
       // Electron starts the original CLI only after this process has exited.
       app.relaunch({execPath: command.executable, args: command.args});
     }
-    app.quit();
+    void shutdown();
   } catch (error) {
     for (const key of restartEnvironment) {
       if (previousEnvironment[key] === undefined) delete process.env[key];
@@ -970,6 +1040,8 @@ let agentHistoryMaintenance:
 async function shutdown(): Promise<void> {
   if (shuttingDown) return;
   shuttingDown = true;
+  if (closeConfirmationReady)
+    sendConfigurationClose('varisdev:closing-configurations');
   snapshotDelivery.dispose();
   clearInterval(updateTimer);
   unsubscribe();
@@ -1007,10 +1079,16 @@ async function shutdown(): Promise<void> {
 }
 
 app.on('before-quit', event => {
-  if (!cleanupFinished) {
-    event.preventDefault();
+  if (cleanupFinished) return;
+  event.preventDefault();
+  if (shuttingDown || restarting || closeConfirmation) return;
+  if (!closeConfirmationReady) {
     void shutdown();
+    return;
   }
+  void confirmCloseConfigurations().then(accepted => {
+    if (accepted) void shutdown();
+  });
 });
 app.on('window-all-closed', () => app.quit());
 app.on('activate', showWindow);

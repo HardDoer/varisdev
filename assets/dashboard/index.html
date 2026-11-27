@@ -188,7 +188,11 @@
       <button id="session-history-choose" class="quiet-button" type="button">
         Choose folder
       </button>
-      <p id="session-history-status" role="status"></p>
+      <p
+        id="session-history-status"
+        class="conversation-progress"
+        role="status"
+      ></p>
       <p id="session-history-error" class="form-error" role="alert" hidden></p>
       <ul id="session-history-list" aria-label="Saved sessions"></ul>
     </dialog>
@@ -244,9 +248,13 @@
             >First message <span class="muted">(optional)</span></label
           >
           <textarea id="new-agent-task" rows="5" maxlength="64000"></textarea>
-          <p id="new-agent-status" class="muted" role="status"></p>
-          <p id="new-agent-error" class="form-error" role="alert" hidden></p>
         </div>
+        <p
+          id="new-agent-status"
+          class="conversation-progress"
+          role="status"
+        ></p>
+        <p id="new-agent-error" class="form-error" role="alert" hidden></p>
         <div class="dialog-footer agent-template-dialog-footer">
           <button id="new-agent-cancel" class="quiet-button" type="button">
             Cancel
@@ -309,7 +317,7 @@
             </div>
             <select
               id="agent-template-picker"
-              aria-label="Saved agent configuration"
+              aria-label="Agent configuration"
             ></select>
             <div id="agent-template-list" class="agent-template-list"></div>
             <p id="agent-template-list-empty" class="muted">
@@ -501,11 +509,36 @@
                 class="primary-button"
                 type="submit"
               >
-                Save agent
+                Save
               </button>
             </div>
           </form>
         </div>
+      </div>
+    </dialog>
+
+    <dialog
+      id="agent-template-confirmation"
+      aria-labelledby="agent-template-confirmation-title"
+      aria-describedby="agent-template-confirmation-message"
+    >
+      <div class="dialog-heading">
+        <h2 id="agent-template-confirmation-title"></h2>
+      </div>
+      <div class="agent-template-confirmation-body">
+        <p id="agent-template-confirmation-message"></p>
+        <ul id="agent-template-confirmation-list"></ul>
+      </div>
+      <div class="dialog-footer">
+        <button
+          id="agent-template-confirmation-cancel"
+          class="quiet-button"
+          type="button"
+          autofocus
+        >
+          Cancel
+        </button>
+        <button id="agent-template-confirmation-accept" type="button"></button>
       </div>
     </dialog>
 
@@ -1014,6 +1047,11 @@
       </div>
     </aside>
     <main>
+      <div id="conversation-opening" role="status">
+        <span class="conversation-progress" data-pending
+          >Loading workspaces…</span
+        >
+      </div>
       <section
         id="welcome"
         class="welcome"
@@ -1073,9 +1111,6 @@
                     type="button"
                   >
                     Open workspace configuration
-                  </button>
-                  <button id="new-session" class="primary-button" type="button">
-                    Open folder
                   </button>
                   <button
                     id="start-session"
@@ -2103,6 +2138,12 @@
                       tabindex="0"
                     ></span>
                   </div>
+                  <div
+                    id="prompt-images"
+                    class="prompt-images"
+                    aria-label="Attached images"
+                    hidden
+                  ></div>
                   <p
                     id="prompt-error"
                     class="form-error"

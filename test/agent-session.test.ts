@@ -39,6 +39,7 @@ import {
   type AgentTemplate,
 } from '../src/agents/templates.ts';
 import {workspaceConfigPaths} from '../src/dashboard/workspace-config.ts';
+import {processImage} from '../src/sharp.ts';
 
 function toolContext(ctx: ExtensionContext): ExtensionToolContext {
   return Object.assign(ctx, {
@@ -207,7 +208,7 @@ void test(
           id: 'worker-model',
           name: 'Worker model',
           reasoning: true,
-          input: ['text'],
+          input: ['text', 'image'],
           cost: {input: 2, output: 4, cacheRead: 0.2, cacheWrite: 0.3},
           contextWindow: 128000,
           maxTokens: 1000,
@@ -381,15 +382,42 @@ void test(
       'varisdev-agent-test',
       'rotated-parent-key',
     );
+    const promptImage = await processImage({
+      input: Buffer.from(
+        '<svg xmlns="http://www.w3.org/2000/svg" width="8" height="8"><rect width="8" height="8" fill="red"/></svg>',
+      ),
+      output: 'png',
+      limitInputPixels: 40_000_000,
+    });
     assert.equal(
       await worker.run(
         'Summarize your previous answer.',
         AbortSignal.timeout(5000),
         () => {},
+        undefined,
+        undefined,
+        [
+          {
+            type: 'image',
+            mimeType: 'image/png',
+            data: promptImage.data.toString('base64'),
+          },
+        ],
       ),
       'Final answer 3',
     );
     assert.match(JSON.stringify(requests[2].messages), /Final answer 2/);
+    const followUp = requests[2].messages.findLast(
+      message => message.role === 'user',
+    );
+    assert.match(JSON.stringify(followUp?.content), /data:image\/png;base64,/);
+    assert.equal(
+      worker.conversation?.conversation.findLast(
+        message => message.role === 'user',
+      )?.visualizations?.length,
+      1,
+      'Image prompts remain in the worker conversation',
+    );
     assert.equal(worker.usage?.calls.length, 3);
     assert.equal(worker.usage?.totalTokens, 330);
     assert.deepEqual(

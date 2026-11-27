@@ -24,7 +24,13 @@ export async function runAgentSessionRequest(
       const command = parseSlashCommand(request.prompt);
       if (command && nativeCommand(command.name))
         await manager.command(request.agentId, request.prompt);
-      else await manager.send(request.agentId, request.prompt);
+      else
+        await manager.send(
+          request.agentId,
+          request.prompt,
+          undefined,
+          request.images,
+        );
       return;
     }
     case 'abort':

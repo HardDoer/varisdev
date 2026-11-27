@@ -28,7 +28,9 @@ Build and Plan are optional primary agents. General and Explore are optional sub
 
 ## Storage and scopes
 
-Open **Menu → Agent settings → Agent configurations** to create or edit Markdown profiles. Higher scopes override fields from lower scopes:
+Open **Menu → Agent settings → Agent configurations** to create or edit Markdown profiles. You can switch between configurations without losing your edits. **Save** lists all pending changes for confirmation. If some files fail to save, their drafts remain available to edit or retry. Closing the editor, quitting VarisDev, or choosing a different folder asks before discarding drafts.
+
+Higher scopes override fields from lower scopes:
 
 1. **Workspace (this machine)** applies to this project on the current machine.
 2. **Repository** can be shared through version control.

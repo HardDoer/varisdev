@@ -5,6 +5,10 @@ import {bindConversationLinks, renderFileLinks} from './file-links.js';
 import {createThemeScene} from './theme-scene.js';
 import {mainUnit, primaryUnit} from './scene-primary.js';
 import {createDraftStore, flushDrafts} from './draft-storage.js';
+import {
+  promptImages,
+  readPromptImages,
+} from '../../src/dashboard/prompt-images.mjs';
 import {createFactoryCane} from './factory-cane.js';
 import {createFactoryGun} from './factory-gun.js';
 import {createFactoryFlamethrower} from './factory-flamethrower.js';
@@ -30,6 +34,7 @@ import {initPanelLayout} from './panel-layout.js';
 import {initInspectorPanels} from './inspector-panels.js';
 import {initComposerResize} from './composer-resize.js';
 import {initSessionHistory} from './session-history.js';
+import {setConversationProgress} from './conversation-progress.js';
 import {initRecentProjects} from './recent-projects.js';
 import {initAgentControls} from './agent-controls.js';
 import {initAgentTemplates} from './agent-templates.js';
@@ -162,6 +167,8 @@ const promptDrafts = new Map(
     },
   ]),
 );
+const pendingPromptImages = new Map();
+let promptImageView;
 const composerHeightKey = 'varisdev.composer-heights.v1';
 const composerHeights = new Map();
 try {
@@ -198,7 +205,7 @@ function saveComposerHeight(id, height) {
 const workspaceCache = new Map();
 const workspacePending = new Set();
 const promptErrors = new Map();
-const sending = new Set();
+const sending = new Map();
 const stopping = new Set();
 const closingSessions = new Set();
 const pausedActivity = new Set();
@@ -222,6 +229,8 @@ let conversationScrollTop;
 let lastLayout = [];
 let workspaceRendered = '';
 let creating = false;
+let initialStatePending = Boolean(api);
+const openingConversations = new Map();
 // Retain the outgoing view until the replacement reply identifies its successor.
 let sessionReplacement;
 let latestHub = state.hub;
@@ -516,7 +525,9 @@ function restorePosition(textarea, position) {
 }
 function persistComposerDraft(id) {
   const draft = promptDrafts.get(id);
-  if (promptDraftStore.save(id, draft?.value ? draft : undefined)) {
+  const recovery = draft ? {...draft} : undefined;
+  if (recovery) delete recovery.images;
+  if (promptDraftStore.save(id, draft?.value ? recovery : undefined)) {
     if (
       promptDraftStorageError &&
       $('prompt-error').textContent === promptDraftStorageError
@@ -540,6 +551,7 @@ function saveDraft() {
   const revision =
     (previous?.revision || 0) + Number(previous?.value !== textarea.value);
   promptDrafts.set(id, {
+    ...previous,
     value: textarea.value,
     revision,
     ...position,
@@ -560,6 +572,7 @@ function restoreDraft(id) {
   };
   textarea.value = draft.value;
   textarea.style.height = composerHeights.get(id) ?? draft.height;
+  renderPromptImages(id);
   const error = promptErrors.get(id) || promptDraftStorageError;
   $('prompt-error').hidden = !error;
   if (error) text($('prompt-error'), error);
@@ -568,16 +581,22 @@ function restoreDraft(id) {
 }
 function clearSubmittedDraft(id, submitted) {
   const current = promptDrafts.get(id);
+  const images = current?.images?.filter(
+    image => !submitted.images?.includes(image),
+  );
   if (
     current?.revision !== submitted.revision ||
-    current.value !== submitted.value
-  )
+    current.value !== submitted.value ||
+    (id === conversationId() && $('parent-prompt').value !== submitted.value)
+  ) {
+    if (images?.length !== current?.images?.length)
+      setPromptImages(id, images || []);
     return;
-  if (id === conversationId() && $('parent-prompt').value !== submitted.value)
-    return;
+  }
   promptDrafts.set(id, {
     ...current,
     value: '',
+    images: images?.length ? images : undefined,
     revision: current.revision + 1,
     start: 0,
     end: 0,
@@ -587,6 +606,85 @@ function clearSubmittedDraft(id, submitted) {
   });
   persistComposerDraft(id);
   if (id === conversationId()) restoreDraft(id);
+}
+function renderPromptImages(id) {
+  const images = promptDrafts.get(id)?.images;
+  $('parent-prompt').required = !images?.length;
+  if (promptImageView?.id === id && promptImageView.images === images) return;
+  promptImageView = {id, images};
+  const list = $('prompt-images');
+  list.replaceChildren();
+  list.hidden = !images?.length;
+  images?.forEach((image, index) => {
+    const item = document.createElement('div');
+    item.className = 'prompt-image';
+    const preview = document.createElement('img');
+    preview.src = `data:${image.mimeType};base64,${image.data}`;
+    preview.alt = `Image ${index + 1}`;
+    const remove = document.createElement('button');
+    remove.type = 'button';
+    remove.className = 'quiet-button';
+    remove.textContent = 'Remove';
+    remove.setAttribute('aria-label', `Remove image ${index + 1}`);
+    remove.addEventListener('click', () => {
+      saveDraft();
+      setPromptImages(
+        id,
+        images.filter(candidate => candidate !== image),
+      );
+      $('parent-prompt').focus();
+    });
+    item.append(preview, remove);
+    list.append(item);
+  });
+}
+function setPromptImages(id, images) {
+  const draft = promptDrafts.get(id) || {value: '', revision: 0};
+  promptDrafts.set(id, {
+    ...draft,
+    images: images.length ? images : undefined,
+  });
+  persistComposerDraft(id);
+  if (id === conversationId()) renderPromptImages(id);
+}
+function pastePromptImages(event) {
+  if (!conversationPromptable()) return;
+  const clipboard = event.clipboardData;
+  if (!clipboard) return;
+  let files = [...clipboard.items]
+    .filter(item => item.kind === 'file' && item.type.startsWith('image/'))
+    .map(item => item.getAsFile())
+    .filter(Boolean);
+  if (!files.length)
+    files = [...clipboard.files].filter(file => file.type.startsWith('image/'));
+  if (!files.length) return;
+  // Leave the browser's text paste and undo behavior in place for mixed content.
+  if (!clipboard.getData('text/plain')) event.preventDefault();
+  saveDraft();
+  const id = conversationId();
+  const operation = (pendingPromptImages.get(id) || Promise.resolve())
+    .then(async () => {
+      const images = await readPromptImages(files);
+      const combined = [...(promptDrafts.get(id)?.images || []), ...images];
+      promptImages(combined);
+      setPromptImages(id, combined);
+      promptErrors.delete(id);
+      if (id === conversationId()) restoreDraft(id);
+    })
+    .catch(error => {
+      promptErrors.set(
+        id,
+        error instanceof Error ? error.message : String(error),
+      );
+      if (id === conversationId()) showError(error, $('prompt-error'));
+    })
+    .finally(() => {
+      if (pendingPromptImages.get(id) === operation)
+        pendingPromptImages.delete(id);
+      renderComposer();
+    });
+  pendingPromptImages.set(id, operation);
+  renderComposer();
 }
 function expandEditor(element, textarea, button) {
   if (expandedEditor) {
@@ -1999,7 +2097,11 @@ function renderComposer(
     closing;
   text($('abort-parent'), stopping.has(id) ? 'Stopping…' : 'Stop · Esc');
   $('send-prompt').disabled =
-    !promptable || sending.has(id) || stopping.has(id) || closing;
+    !promptable ||
+    sending.has(id) ||
+    pendingPromptImages.has(id) ||
+    stopping.has(id) ||
+    closing;
   const steering =
     ['running', 'queued'].includes(unit.status) ||
     (parent && Boolean(data.pendingPrompt));
@@ -2114,6 +2216,7 @@ function render() {
   factoryGun.setSession(hasSession ? state.sessionId : null);
   factoryFlamethrower.setSession(hasSession ? state.sessionId : null);
   appMenu.place(hasSession);
+  renderConversationProgress();
   renderSessionActions();
   agentTemplates.render?.();
   if (!themesDiscovered || themeSessionId !== state.sessionId) {
@@ -2141,7 +2244,9 @@ function render() {
   }
   itemContextMenu.sync();
   workspaceRename.sync();
-  whatsNew.ready(snapshotVersion > 0 && !state.hub.startup);
+  whatsNew.ready(
+    snapshotVersion > 0 && !state.hub.opening && !state.hub.startup,
+  );
 }
 function normalizeMainHub(hub) {
   return {
@@ -2155,6 +2260,7 @@ function normalizeMainHub(hub) {
 function receive(hub) {
   if (state.disposed) return;
   snapshotVersion++;
+  initialStatePending = false;
   hub = normalizeMainHub(hub);
   latestHub = hub;
   if (sessionReplacement) {
@@ -2223,17 +2329,51 @@ function applyMotion() {
 async function refreshState() {
   const version = snapshotVersion;
   const hub = await api.getState();
-  if (version === snapshotVersion) receive(hub);
+  if (version !== snapshotVersion) return false;
+  receive(hub);
+  return true;
 }
-async function selectOpenedSession(id) {
+function focusPrompt() {
+  $('parent-prompt').focus();
+}
+async function selectOpenedSession(id, focus = true) {
   terminalTabs.showPrompt();
   state.desiredSessionId = id;
-  if (state.hub.sessions.some(item => item.session.id === id)) {
-    selectSession(id);
-    state.desiredSessionId = null;
-  } else await refreshState();
-  $('parent-prompt').focus();
+  try {
+    const available = () =>
+      state.hub.sessions.some(item => item.session.id === id);
+    if (!available()) {
+      const applied = await refreshState();
+      if (!applied && !available()) await refreshState();
+    }
+    if (!available()) throw new Error('The conversation is unavailable.');
+    if (state.sessionId === id && state.unitId === 'parent') render();
+    else selectSession(id);
+  } finally {
+    if (state.desiredSessionId === id) state.desiredSessionId = null;
+  }
+  if (focus) focusPrompt();
   void recentProjects.refresh();
+}
+function renderConversationProgress() {
+  const status = $('conversation-opening');
+  const message =
+    [...openingConversations.values()].at(-1) ||
+    (state.hub.opening ? 'Opening conversation…' : '') ||
+    (initialStatePending ? 'Loading workspaces…' : '');
+  status.hidden = !message || Boolean(state.hub.startup?.ui.dialogs.length);
+  setConversationProgress(status.firstElementChild, message, Boolean(message));
+}
+async function withConversationProgress(message, operation) {
+  const token = Symbol();
+  openingConversations.set(token, message);
+  renderConversationProgress();
+  try {
+    return await operation();
+  } finally {
+    openingConversations.delete(token);
+    renderConversationProgress();
+  }
 }
 function renderSessionActions() {
   $('open-workspace-config').disabled = !api?.openWorkspaceConfiguration;
@@ -2250,8 +2390,7 @@ function renderSessionActions() {
     closingSessions.has(id) ||
     closingSessions.has(session.id);
   recentProjects.setBusy(Boolean(creating));
-  for (const id of ['new-session', 'welcome-create'])
-    $(id).disabled = Boolean(creating);
+  $('welcome-create').disabled = Boolean(creating) || !api?.chooseFolder;
   const replacementCwd = session?.cwd;
   $('start-session').hidden = !workspaceActions || !replacementCwd;
   $('start-session').disabled =
@@ -2302,22 +2441,22 @@ async function openFolder(folder) {
     const recent = typeof folder === 'string';
     const cwd = recent ? folder : await api.chooseFolder();
     if (!cwd) return;
-    text($('new-session'), 'Opening…');
-    const existing =
-      recent &&
-      state.hub.sessions.find(
-        item => item.session.cwd === cwd && item.session.status !== 'closed',
-      );
-    const result = existing
-      ? {id: existing.session.id}
-      : await api.createSession({cwd});
-    await selectOpenedSession(result.id);
+    await withConversationProgress('Opening conversation…', async () => {
+      const existing =
+        recent &&
+        state.hub.sessions.find(
+          item => item.session.cwd === cwd && item.session.status !== 'closed',
+        );
+      const result = existing
+        ? {id: existing.session.id}
+        : await api.createSession({cwd});
+      await selectOpenedSession(result.id);
+    });
   } catch (error) {
     showError(error);
   } finally {
     creating = false;
     renderSessionActions();
-    text($('new-session'), 'Open folder');
   }
 }
 async function startSession(submission) {
@@ -2335,15 +2474,20 @@ async function startSession(submission) {
   $('app-error').hidden = true;
   render();
   try {
-    const result = await api.createSession({cwd, replaceSessionId: id});
-    workspaceCache.delete(id);
-    pausedActivity.delete(id);
-    if (submission?.draft) clearSubmittedDraft(id, submission.draft);
-    state.desiredSessionId = result.id;
-    sessionReplacement = undefined;
-    receive(latestHub);
-    await selectOpenedSession(result.id);
-    return true;
+    return await withConversationProgress(
+      'Resetting conversation…',
+      async () => {
+        const result = await api.createSession({cwd, replaceSessionId: id});
+        workspaceCache.delete(id);
+        pausedActivity.delete(id);
+        if (submission?.draft) clearSubmittedDraft(id, submission.draft);
+        state.desiredSessionId = result.id;
+        sessionReplacement = undefined;
+        receive(latestHub);
+        await selectOpenedSession(result.id);
+        return true;
+      },
+    );
   } catch (error) {
     showError(error);
     return false;
@@ -2472,16 +2616,18 @@ async function sendPrompt(event) {
   const id = conversationId();
   const textarea = $('parent-prompt');
   const prompt = textarea.value.trim();
+  const images = promptDrafts.get(id)?.images;
   const session = selectedUnit();
   if (
     !api ||
     !session ||
     !conversationPromptable() ||
     sending.has(id) ||
+    pendingPromptImages.has(id) ||
     stopping.has(id) ||
     closingSessions.has(id) ||
     closingSessions.has(ownerId) ||
-    !prompt
+    (!prompt && !images?.length)
   )
     return;
   saveDraft();
@@ -2489,12 +2635,14 @@ async function sendPrompt(event) {
   const command = parseSlashCommand(prompt);
   const native = command && nativeCommand(command.name);
   let animated = false;
-  sending.add(id);
+  sending.set(id, submitted);
   promptErrors.delete(id);
   $('prompt-error').hidden = true;
   $('app-error').hidden = true;
   renderComposer();
   try {
+    if (images?.length && native)
+      throw new Error('Images cannot be attached to commands.');
     if (agentId && command && ['model', 'thinking'].includes(command.name)) {
       if (!command.args) await openAgentSettings(ownerId, agentId);
       else {
@@ -2557,8 +2705,18 @@ async function sendPrompt(event) {
           action: 'command',
           command: prompt,
         });
-      else await api.agentSession(ownerId, {agentId, action: 'prompt', prompt});
-    } else await api.promptSession(id, {prompt});
+      else
+        await api.agentSession(ownerId, {
+          agentId,
+          action: 'prompt',
+          prompt,
+          ...(images?.length ? {images} : {}),
+        });
+    } else
+      await api.promptSession(id, {
+        prompt,
+        ...(images?.length ? {images} : {}),
+      });
     if (command?.name === 'reload') await refreshSessionFeatures(id);
     if (!native) {
       pausedActivity.delete(id);
@@ -2593,6 +2751,7 @@ async function abortParent() {
     closingSessions.has(ownerId)
   )
     return;
+  const submitted = sending.get(id);
   stopping.add(id);
   promptErrors.delete(id);
   $('prompt-error').hidden = true;
@@ -2608,19 +2767,35 @@ async function abortParent() {
     const recovered = [
       ...(queued?.steering || []),
       ...(queued?.followUp || []),
-    ];
-    if (recovered.length) {
+    ].filter(text => text.trim());
+    const recoveredImages = queued?.images || [];
+    if (recovered.length || recoveredImages.length) {
       if (id === conversationId()) saveDraft();
       const draft = promptDrafts.get(id) || {value: '', revision: 0};
-      // A submitted draft can still be awaiting its acknowledgement when Stop wins.
-      const submitted =
-        sending.has(id) && recovered.includes(draft.value.trim());
-      const existing = submitted ? '' : draft.value;
-      const prefix = recovered.join('\n\n') + (existing ? '\n\n' : '');
+      const textWasRecovered =
+        submitted?.revision === draft.revision &&
+        recovered.includes(draft.value.trim());
+      const existing = textWasRecovered ? '' : draft.value;
+      const prefix = recovered.length
+        ? recovered.join('\n\n') + (existing ? '\n\n' : '')
+        : '';
       const value = prefix + existing;
+      // Stop may return the attachments before the pending send is acknowledged.
+      const matching = [...recoveredImages];
+      const draftImages = (draft.images || []).filter(image => {
+        if (!submitted?.images?.includes(image)) return true;
+        const index = matching.findIndex(
+          item => item.mimeType === image.mimeType && item.data === image.data,
+        );
+        if (index === -1) return true;
+        matching.splice(index, 1);
+        return false;
+      });
+      const images = [...recoveredImages, ...draftImages];
       promptDrafts.set(id, {
         ...draft,
         value,
+        images: images.length ? images : undefined,
         revision: draft.revision + 1,
         start: existing ? prefix.length + (draft.start || 0) : value.length,
         end: existing ? prefix.length + (draft.end || 0) : value.length,
@@ -2665,7 +2840,6 @@ async function loadWorkspace() {
   }
 }
 
-$('new-session').addEventListener('click', openFolder);
 $('welcome-create').addEventListener('click', openFolder);
 $('open-workspace-config').addEventListener('click', async () => {
   const menu = $('app-menu-panel');
@@ -2701,6 +2875,7 @@ bindConversationLinks($('conversation'), {
   onError: showError,
 });
 initTextareaResize($('parent-prompt-resize'), $('parent-prompt'));
+$('parent-prompt').addEventListener('paste', pastePromptImages);
 for (const event of ['input', 'select', 'keyup', 'pointerup', 'scroll', 'blur'])
   $('parent-prompt').addEventListener(event, saveDraft);
 document.addEventListener('selectionchange', () => {
@@ -2961,6 +3136,8 @@ const routeNativeCommand = createNativeCommandRouter({
 $('hotkeys-close').addEventListener('click', () => $('hotkeys-dialog').close());
 const receiveNavigation = createNavigationReceiver({
   api,
+  opening: operation =>
+    withConversationProgress('Opening conversation…', operation),
   async opened(id, draft) {
     // Save the currently displayed editor before selecting or seeding another one.
     saveDraft();
@@ -3118,16 +3295,26 @@ const agentTemplates = initAgentTemplates({
   api,
   selected: () => snapshot(),
   launchCwd: () => state.hub.launchCwd,
-  opened: selectOpenedSession,
+  opened: id => selectOpenedSession(id, false),
+  focusPrompt,
 });
+const cleanupConfigurationClose = api?.onCloseConfigurations?.(
+  onPrompt =>
+    agentTemplates.confirmCloseConfigurations({keepDrafts: true, onPrompt}),
+  () => agentTemplates.dispose(),
+  showError,
+);
 const cleanupSessionHistory = initSessionHistory({
   api,
   currentFolder: () => snapshot()?.session.cwd || state.hub.launchCwd,
-  opened: selectOpenedSession,
+  opened: id => selectOpenedSession(id, false),
+  focusPrompt,
 });
 const cleanupSessionSelection = api?.onSelectSession?.(id => {
   state.desiredSessionId = id;
-  refreshState().catch(showError);
+  withConversationProgress('Opening conversation…', refreshState).catch(
+    showError,
+  );
 });
 $('fallback').hidden = scene.hasCanvas();
 $('factory-canvas').hidden = !scene.hasCanvas();
@@ -3202,6 +3389,7 @@ window.addEventListener('unload', () => {
   cleanupPanelResize();
   cleanupComposerResize();
   recentProjects.dispose();
+  cleanupConfigurationClose?.();
   agentTemplates.dispose();
   cleanupSessionHistory();
   cleanupSessionSelection?.();
@@ -3219,7 +3407,11 @@ if (api) {
     .then(hub => {
       if (snapshotVersion === initialVersion) receive(hub);
     })
-    .catch(error => showError(error));
+    .catch(error => {
+      initialStatePending = false;
+      renderConversationProgress();
+      showError(error);
+    });
   clock = setInterval(() => {
     if (document.hidden || state.disposed) return;
     for (const [id, entry] of workerNodes) {
@@ -3248,8 +3440,6 @@ if (api) {
     }
   }, 1000);
 } else {
-  $('new-session').disabled = true;
-  $('welcome-create').disabled = true;
   showError(
     'Open the VarisDev desktop app. The native desktop API is unavailable.',
   );

@@ -11,6 +11,7 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   ModelRuntime,
+  ModelRegistry,
   SessionManager,
   SettingsManager,
 } from '@earendil-works/pi-coding-agent';
@@ -19,6 +20,11 @@ import {
   type DesktopDashboardParent,
 } from '../src/dashboard/parent.ts';
 import {DashboardHub} from '../src/dashboard/hub.ts';
+import {clearSessionQueue} from '../src/dashboard/stopped-messages.ts';
+import {AgentOrchestrator} from '../src/agents/orchestrator.ts';
+import {createSessionWorker} from '../src/agents/session.ts';
+import {runAgentSessionRequest} from '../src/dashboard/agent-session.ts';
+import type {ImageContent} from '@earendil-works/pi-ai';
 import type {DashboardState} from '../src/dashboard/state.ts';
 import {registerFactory} from '../src/dashboard/index.ts';
 import {registerAgentTools} from '../src/tools/agents.ts';
@@ -156,6 +162,172 @@ async function fixture(t: TestContext) {
     },
   };
 }
+
+const queuedImages: ImageContent[] = [
+  {type: 'image', mimeType: 'image/png', data: 'YWJj'},
+  {type: 'image', mimeType: 'image/webp', data: 'ZGVm'},
+];
+
+void test(
+  'queue recovery drains both Pi queues once and preserves modes and image order',
+  {timeout: 10000},
+  async t => {
+    const env = await fixture(t);
+    const runtime = await ModelRuntime.create({
+      authPath: join(env.agentDir, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    });
+    const settingsManager = SettingsManager.inMemory({
+      steeringMode: 'one-at-a-time',
+      followUpMode: 'one-at-a-time',
+    });
+    const loader = new DefaultResourceLoader({
+      cwd: env.cwd,
+      agentDir: env.agentDir,
+      settingsManager,
+      noExtensions: true,
+    });
+    await loader.reload();
+    const {session} = await createAgentSession({
+      cwd: env.cwd,
+      agentDir: env.agentDir,
+      modelRuntime: runtime,
+      settingsManager,
+      resourceLoader: loader,
+      sessionManager: SessionManager.inMemory(env.cwd),
+    });
+    env.cleanup(async () => session.dispose());
+    const clear = session.clearQueue.bind(session);
+    const clearing = t.mock.method(session, 'clearQueue', () => {
+      assert.equal(session.agent.steeringMode, 'one-at-a-time');
+      assert.equal(session.agent.followUpMode, 'one-at-a-time');
+      return clear();
+    });
+    await session.steer('mixed steering', queuedImages.slice(0, 1));
+    await session.steer('', queuedImages.slice(1));
+    await session.followUp('mixed follow-up', queuedImages.slice(1));
+    await session.followUp('', queuedImages.slice(0, 1));
+    assert.deepEqual(clearSessionQueue(session), {
+      steering: ['mixed steering', ''],
+      followUp: ['mixed follow-up', ''],
+      images: [...queuedImages, queuedImages[1], queuedImages[0]],
+    });
+    assert.equal(clearing.mock.callCount(), 1);
+    assert.equal(session.agent.hasQueuedMessages(), false);
+    assert.equal(settingsManager.getSteeringMode(), 'one-at-a-time');
+    assert.equal(settingsManager.getFollowUpMode(), 'one-at-a-time');
+    await session.followUp('', queuedImages);
+    assert.deepEqual(clearSessionQueue(session), {
+      steering: [],
+      followUp: [''],
+      images: queuedImages,
+    });
+    assert.equal(
+      clearing.mock.callCount(),
+      2,
+      'Follow-up images are not duplicated when steering is empty',
+    );
+    await session.steer('text only');
+    assert.deepEqual(clearSessionQueue(session), {
+      steering: ['text only'],
+      followUp: [],
+    });
+    assert.deepEqual(clearSessionQueue(session), {steering: [], followUp: []});
+  },
+);
+
+void test(
+  'owned Main Stop restores mixed and image-only steering attachments',
+  {timeout: 15000},
+  async t => {
+    const env = await fixture(t);
+    const parent = await createDashboardParent({cwd: env.cwd});
+    env.cleanup(() => parent.close());
+    const running = parent.prompt('Hold while images are queued');
+    await until(() => !!env.held);
+    await parent.prompt('mixed steering', queuedImages.slice(0, 1));
+    await parent.prompt('', queuedImages.slice(1));
+    assert.deepEqual(await parent.abort(), {
+      steering: ['mixed steering', ''],
+      followUp: [],
+      images: queuedImages,
+    });
+    await running;
+    assert.deepEqual(await parent.abort(), {steering: [], followUp: []});
+    await parent.prompt('Resume without stopped images');
+    assert.equal(env.requests.length, 2);
+    assert.doesNotMatch(JSON.stringify(env.requests[1].messages), /image_url/);
+  },
+);
+
+void test(
+  'primary agent Stop restores mixed and image-only steering attachments',
+  {timeout: 15000},
+  async t => {
+    const env = await fixture(t);
+    const runtime = await ModelRuntime.create({
+      authPath: join(env.agentDir, 'auth.json'),
+      modelsPath: null,
+      refreshOnCreate: false,
+      allowModelNetwork: false,
+    });
+    runtime.registerProvider(env.provider, env.config);
+    const registry = new ModelRegistry(runtime);
+    const manager = new AgentOrchestrator();
+    env.cleanup(() => manager.close());
+    const {id} = manager.spawn(
+      {
+        name: 'Image recovery',
+        task: 'Hold while images are queued',
+        cwd: env.cwd,
+        model: `${env.provider}/one`,
+        agentMode: 'primary',
+      },
+      id =>
+        createSessionWorker({
+          id,
+          parentSessionId: 'image-recovery-parent',
+          cwd: env.cwd,
+          name: 'Image recovery',
+          model: runtime.getModel(env.provider, 'one')!,
+          modelRegistry: registry,
+          thinkingLevel: 'low',
+          agentToolsExtension: pi => {
+            registerAgentTools(pi);
+          },
+        }),
+    );
+    await until(() => !!env.held);
+    await runAgentSessionRequest(manager, {
+      agentId: id,
+      action: 'prompt',
+      prompt: 'mixed steering',
+      images: queuedImages.slice(0, 1),
+    });
+    await runAgentSessionRequest(manager, {
+      agentId: id,
+      action: 'prompt',
+      prompt: '',
+      images: queuedImages.slice(1),
+    });
+    assert.deepEqual(
+      await runAgentSessionRequest(manager, {agentId: id, action: 'abort'}),
+      {
+        steering: ['mixed steering', ''],
+        followUp: [],
+        images: queuedImages,
+      },
+    );
+    assert.deepEqual(await manager.abort(id), {steering: [], followUp: []});
+    await manager.send(id, 'Resume without stopped images');
+    await manager.wait([id]);
+    assert.equal(manager.get(id).status, 'completed');
+    assert.equal(env.requests.length, 2);
+    assert.doesNotMatch(JSON.stringify(env.requests[1].messages), /image_url/);
+  },
+);
 
 async function respond(
   parent: DesktopDashboardParent,

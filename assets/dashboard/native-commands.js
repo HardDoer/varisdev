@@ -35,7 +35,12 @@ export function createNativeCommandRouter({api, newSession, hotkeys}) {
 }
 
 /** Observe every parent, including those not currently selected in the window. */
-export function createNavigationReceiver({api, opened, failed}) {
+export function createNavigationReceiver({
+  api,
+  opening = operation => operation(),
+  opened,
+  failed,
+}) {
   const seen = new Set();
   let queue = Promise.resolve();
   return hub => {
@@ -61,7 +66,7 @@ export function createNavigationReceiver({api, opened, failed}) {
         await opened(result.id, navigation.draft);
       };
       const attempt = () =>
-        open().catch(cause =>
+        opening(open).catch(cause =>
           failed(cause, () => {
             queue = queue.then(attempt);
             return queue;

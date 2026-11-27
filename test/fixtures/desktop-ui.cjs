@@ -1,11 +1,18 @@
 /* global process, __dirname, document, requestAnimationFrame, setTimeout, clearTimeout, console, localStorage,
    NodeFilter, Node, Event, KeyboardEvent, innerWidth, innerHeight, getComputedStyle, structuredClone, Storage, DOMException, AbortController, MutationObserver */
 const assert = require('node:assert/strict');
+const {Blob, Buffer} = require('node:buffer');
 const {mkdirSync, realpathSync, writeFileSync} = require('node:fs');
 const {basename, dirname, join, resolve} = require('node:path');
 const {pathToFileURL, URL} = require('node:url');
 const {stripVTControlCharacters} = require('node:util');
-const {app, BrowserWindow, ipcMain} = require('electron');
+const {
+  app,
+  BrowserWindow,
+  clipboard,
+  ClipboardItem,
+  ipcMain,
+} = require('electron');
 
 const [directory, reportPath] = process.argv.slice(2);
 const report = {cases: [], screenshots: []};
@@ -39,6 +46,10 @@ let recentProjectsError;
 let workspaceTemplateResponses;
 let workspaceTemplateDelays;
 let workspaceTemplateErrors;
+let promptReplyGate;
+let queuedPromptImages;
+let agentPromptReplyGate;
+let agentAbortReplyGate;
 let agentPromptError;
 let agentPromptDelay;
 let dialogDelays;
@@ -47,6 +58,7 @@ let agentTemplates;
 let defaultAgentId;
 let defaultAgent;
 let templateError;
+let templateErrorScope;
 let toolSettings;
 let toolSettingsError;
 let resizeMouseIsolated = false;
@@ -507,6 +519,10 @@ function reset() {
   closeDelay = 0;
   closeError = undefined;
   resumeError = undefined;
+  promptReplyGate = undefined;
+  queuedPromptImages = new Map();
+  agentPromptReplyGate = undefined;
+  agentAbortReplyGate = undefined;
   agentPromptError = undefined;
   agentPromptDelay = 0;
   dialogDelays = new Map();
@@ -515,6 +531,7 @@ function reset() {
   defaultAgentId = 'default';
   defaultAgent = undefined;
   templateError = undefined;
+  templateErrorScope = undefined;
   toolSettings = fixtureToolSettings();
   toolSettingsError = undefined;
   archivedSessions = new Map();
@@ -683,10 +700,19 @@ for (const method of ['prompt', 'abort', 'workspace', 'cancelAgent']) {
     }
     if (method === 'prompt' && target.session.status === 'running') {
       target.queue.steering.push(request.prompt);
+      if (request.images?.length)
+        queuedPromptImages.set(sessionId, [
+          ...(queuedPromptImages.get(sessionId) || []),
+          ...request.images,
+        ]);
       window.webContents.send('fixture:snapshot', hub);
     }
+    if (method === 'prompt' && promptReplyGate) await promptReplyGate;
     if (method === 'abort') {
       const cleared = structuredClone(target.queue);
+      const images = queuedPromptImages.get(sessionId);
+      if (images) cleared.images = images;
+      queuedPromptImages.delete(sessionId);
       target.queue = {steering: [], followUp: []};
       window.webContents.send('fixture:snapshot', hub);
       if (abortDelay)
@@ -776,9 +802,14 @@ ipcMain.handle('fixture:agent-session', async (_event, sessionId, request) => {
       'Disposed agent cannot receive prompts',
     );
     agent.queue ||= {steering: [], followUp: []};
-    if (['running', 'queued'].includes(agent.status))
+    if (['running', 'queued'].includes(agent.status)) {
       agent.queue.steering.push(request.prompt);
-    else {
+      if (request.images?.length)
+        queuedPromptImages.set(key, [
+          ...(queuedPromptImages.get(key) || []),
+          ...request.images,
+        ]);
+    } else {
       agent.status = 'running';
       agent.conversation ||= [];
       agent.conversation.push({
@@ -791,9 +822,13 @@ ipcMain.handle('fixture:agent-session', async (_event, sessionId, request) => {
   }
   if (request.action === 'abort') {
     const queue = structuredClone(agent.queue || {steering: [], followUp: []});
+    const images = queuedPromptImages.get(key);
+    if (images) queue.images = images;
+    queuedPromptImages.delete(key);
     agent.queue = {steering: [], followUp: []};
     agent.status = 'cancelled';
     window.webContents.send('fixture:snapshot', hub);
+    if (agentAbortReplyGate) await agentAbortReplyGate;
     if (abortDelay)
       await new Promise(resolve => setTimeout(resolve, abortDelay));
     return queue;
@@ -815,6 +850,10 @@ ipcMain.handle('fixture:agent-session', async (_event, sessionId, request) => {
     resources.set(key, resource);
   }
   window.webContents.send('fixture:snapshot', hub);
+  if (request.action === 'prompt' && agentPromptReplyGate) {
+    const error = await agentPromptReplyGate;
+    if (error) throw new Error(error);
+  }
 });
 
 ipcMain.handle('fixture:choose-folder', async () => {
@@ -854,7 +893,11 @@ ipcMain.handle('fixture:tool-settings', (_event, sessionId) => {
 });
 ipcMain.handle('fixture:save-agent-template', (_event, cwd, input) => {
   calls.push({method: 'saveAgentTemplate', cwd, input});
-  if (templateError) throw new Error(templateError);
+  if (
+    templateError &&
+    (!templateErrorScope || input.scope === templateErrorScope)
+  )
+    throw new Error(templateError);
   const template = agentDefinition(input.scope, input.id, input);
   const existingIndex = agentTemplates.findIndex(
     item =>
@@ -5584,6 +5627,463 @@ async function main() {
   );
 
   await run(
+    'clipboard images stay with Main and agent drafts and submit through prompt APIs',
+    async () => {
+      hub.sessions[0].session.status = 'idle';
+      hub.sessions[0].agents = [
+        {
+          id: 'paste-agent',
+          name: 'Paste agent',
+          agentMode: 'primary',
+          cwd: directory,
+          task: 'Inspect images',
+          status: 'completed',
+          activity: '',
+          model: 'fixture/small',
+          resumable: true,
+          createdAt: at,
+          conversation: [],
+        },
+      ];
+      await publish();
+      const pngs = await evaluate(() =>
+        ['red', 'blue'].map(color => {
+          const canvas = document.createElement('canvas');
+          canvas.width = canvas.height = 8;
+          const context = canvas.getContext('2d');
+          context.fillStyle = color;
+          context.fillRect(0, 0, 8, 8);
+          return canvas.toDataURL('image/png').split(',')[1];
+        }),
+      );
+      const pasteFiles = async (data, mimeType = 'image/png') =>
+        evaluate(
+          ({data, mimeType}) => {
+            const transfer = new window.DataTransfer();
+            data.forEach((value, index) => {
+              const bytes = Uint8Array.from(window.atob(value), char =>
+                char.charCodeAt(0),
+              );
+              transfer.items.add(
+                new window.File([bytes], `${index}.png`, {type: mimeType}),
+              );
+            });
+            const event = new window.ClipboardEvent('paste', {
+              clipboardData: transfer,
+              bubbles: true,
+              cancelable: true,
+            });
+            document.getElementById('parent-prompt').dispatchEvent(event);
+            return event.defaultPrevented;
+          },
+          {data, mimeType},
+        );
+      const attachmentCount = () =>
+        evaluate(() => document.querySelectorAll('#prompt-images img').length);
+      await evaluate(() => {
+        const editor = document.getElementById('parent-prompt');
+        editor.value = 'beforeafter';
+        editor.dispatchEvent(new Event('input', {bubbles: true}));
+        editor.focus();
+        editor.setSelectionRange(6, 6);
+      });
+      await clipboard.writeText(' pasted text ');
+      window.webContents.paste();
+      await until(
+        () =>
+          document.getElementById('parent-prompt').value ===
+          'before pasted text after',
+        'Ordinary clipboard text did not paste at the caret',
+      );
+      assert.equal(await attachmentCount(), 0);
+      await clipboard.write([
+        new ClipboardItem({
+          'image/png': new Blob([Buffer.from(pngs[0], 'base64')], {
+            type: 'image/png',
+          }),
+        }),
+      ]);
+      window.webContents.paste();
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'A native clipboard image did not attach',
+      );
+      assert.equal(await pasteFiles(pngs), true);
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 3 &&
+          !document.getElementById('send-prompt').disabled,
+        'Multiple clipboard images did not attach together',
+      );
+      assert.equal(
+        await evaluate(() => document.getElementById('parent-prompt').value),
+        'before pasted text after',
+      );
+      const largePng = await evaluate(() => {
+        const canvas = document.createElement('canvas');
+        canvas.width = canvas.height = 512;
+        const context = canvas.getContext('2d');
+        const pixels = context.createImageData(512, 512);
+        const bytes = new Uint8Array(pixels.data.buffer);
+        for (let offset = 0; offset < bytes.length; offset += 65536)
+          window.crypto.getRandomValues(bytes.subarray(offset, offset + 65536));
+        for (let index = 3; index < pixels.data.length; index += 4)
+          pixels.data[index] = 255;
+        context.putImageData(pixels, 0, 0);
+        return canvas.toDataURL('image/png').split(',')[1];
+      });
+      assert.ok(
+        largePng.length > 500_000,
+        'Use an image larger than composer recovery storage',
+      );
+      await pasteFiles([largePng]);
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 4 &&
+          !document.getElementById('send-prompt').disabled,
+        'A screenshot-sized image did not attach',
+      );
+      assert.equal(
+        await evaluate(() => document.getElementById('prompt-error').hidden),
+        true,
+        'Images must not exhaust text recovery storage',
+      );
+      const savedDrafts = await evaluate(() =>
+        JSON.parse(localStorage.getItem('varisdev.composer-drafts.v1')),
+      );
+      assert.equal(savedDrafts[0][1].value, 'before pasted text after');
+      assert.equal(
+        Object.hasOwn(savedDrafts[0][1], 'images'),
+        false,
+        'Images stay in memory',
+      );
+      await evaluate(async () => {
+        const {flushDrafts} = await import('./draft-storage.js');
+        flushDrafts();
+      });
+      await evaluate(() => {
+        [...document.querySelectorAll('#parents button')]
+          .find(item => item.textContent.includes('Beta factory'))
+          .click();
+      });
+      await settle();
+      assert.equal(
+        await attachmentCount(),
+        0,
+        'Another workspace starts with its own draft',
+      );
+      await evaluate(() => {
+        const editor = document.getElementById('parent-prompt');
+        editor.value = 'Beta text recovery';
+        editor.dispatchEvent(new Event('input', {bubbles: true}));
+        [...document.querySelectorAll('#parents button')]
+          .find(item => item.textContent.includes('Alpha factory'))
+          .click();
+      });
+      await settle();
+      assert.equal(await attachmentCount(), 4);
+      await evaluate(() =>
+        document.querySelector('[data-context-unit="paste-agent"]').click(),
+      );
+      await settle();
+      assert.equal(
+        await attachmentCount(),
+        0,
+        'An agent has a separate image draft',
+      );
+      await pasteFiles(pngs.slice(1));
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'An image-only agent draft was not ready to send',
+      );
+      agentPromptError = 'Image fixture delivery failed';
+      await evaluate(() =>
+        document.getElementById('prompt-form').requestSubmit(),
+      );
+      await until(
+        () =>
+          !document.getElementById('prompt-error').hidden &&
+          !document.getElementById('send-prompt').disabled,
+        'Agent image delivery error was not displayed',
+      );
+      assert.equal(
+        await attachmentCount(),
+        1,
+        'Delivery errors retain images for retry',
+      );
+      agentPromptError = undefined;
+      await evaluate(() =>
+        document.getElementById('prompt-form').requestSubmit(),
+      );
+      await until(
+        () => document.getElementById('prompt-images').hidden,
+        'Acknowledged agent images were not cleared',
+      );
+      const agentRequest = calls.findLast(
+        call =>
+          call.method === 'agentSession' && call.request.action === 'prompt',
+      );
+      assert.equal(agentRequest.sessionId, 'alpha');
+      assert.equal(agentRequest.request.agentId, 'paste-agent');
+      assert.equal(agentRequest.request.prompt, '');
+      assert.deepEqual(agentRequest.request.images, [
+        {type: 'image', mimeType: 'image/png', data: pngs[1]},
+      ]);
+      await evaluate(() => document.getElementById('back-to-parent').click());
+      await settle();
+      assert.equal(await attachmentCount(), 4);
+      await evaluate(() =>
+        document
+          .querySelector('#prompt-images [aria-label="Remove image 2"]')
+          .click(),
+      );
+      assert.equal(
+        await attachmentCount(),
+        3,
+        'An attachment can be removed independently',
+      );
+      await pasteFiles(pngs.slice(0, 1), 'image/unsupported');
+      await until(
+        () =>
+          !document.getElementById('prompt-error').hidden &&
+          !document.getElementById('send-prompt').disabled,
+        'Unsupported image paste did not show an error',
+      );
+      assert.match(
+        await evaluate(
+          () => document.getElementById('prompt-error').textContent,
+        ),
+        /unsupported media type/,
+      );
+      assert.equal(
+        await attachmentCount(),
+        3,
+        'A failed paste leaves existing images intact',
+      );
+      if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+        await screenshot('clipboard-images-main');
+      const reply = Promise.withResolvers();
+      promptReplyGate = reply.promise;
+      try {
+        await evaluate(() =>
+          document.getElementById('prompt-form').requestSubmit(),
+        );
+        await pasteFiles(pngs.slice(1));
+        await until(
+          () =>
+            document.querySelectorAll('#prompt-images img').length === 4 &&
+            document.getElementById('send-prompt').disabled,
+          'A second paste did not attach during submission',
+        );
+      } finally {
+        reply.resolve();
+        promptReplyGate = undefined;
+      }
+      await until(
+        () =>
+          document.getElementById('parent-prompt').value === '' &&
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'Acknowledgement should clear only the submitted text and attachments',
+      );
+      const mainRequest = calls.findLast(call => call.method === 'prompt');
+      assert.equal(mainRequest.sessionId, 'alpha');
+      assert.equal(mainRequest.request.prompt, 'before pasted text after');
+      assert.equal(mainRequest.request.images.length, 3);
+      assert.equal(mainRequest.request.images[1].data, pngs[1]);
+      assert.equal(mainRequest.request.images[2].data, largePng);
+      await evaluate(() =>
+        document.getElementById('prompt-form').requestSubmit(),
+      );
+      await until(
+        () => document.getElementById('prompt-images').hidden,
+        'The second submission did not clear its attachment',
+      );
+      assert.deepEqual(
+        calls.findLast(call => call.method === 'prompt'),
+        {
+          method: 'prompt',
+          sessionId: 'alpha',
+          request: {
+            prompt: '',
+            images: [{type: 'image', mimeType: 'image/png', data: pngs[1]}],
+          },
+        },
+      );
+      const remainingDrafts = await evaluate(() =>
+        JSON.parse(localStorage.getItem('varisdev.composer-drafts.v1')),
+      );
+      assert.deepEqual(
+        remainingDrafts.map(([id, draft]) => [id, draft.value]),
+        [['beta', 'Beta text recovery']],
+      );
+      await reloadPage();
+      assert.equal(await attachmentCount(), 0);
+      await evaluate(() => {
+        [...document.querySelectorAll('#parents button')]
+          .find(item => item.textContent.includes('Beta factory'))
+          .click();
+      });
+      await settle();
+      assert.equal(
+        await evaluate(() => document.getElementById('parent-prompt').value),
+        'Beta text recovery',
+        'Unrelated text drafts retain durable recovery',
+      );
+
+      hub.sessions[0].session.status = 'running';
+      await publish();
+      await evaluate(() =>
+        document
+          .querySelector('#parents [data-context-session="alpha"]')
+          .click(),
+      );
+      await pasteFiles(pngs.slice(0, 1));
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'Image-only steering was not ready to send',
+      );
+      await evaluate(() =>
+        document.getElementById('prompt-form').requestSubmit(),
+      );
+      await until(
+        () => document.getElementById('prompt-images').hidden,
+        'Image-only steering did not leave the composer after acknowledgement',
+      );
+      await pasteFiles(pngs.slice(1));
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'Mixed steering was not ready to send',
+      );
+      const pendingSteering = Promise.withResolvers();
+      promptReplyGate = pendingSteering.promise;
+      try {
+        await evaluate(() => {
+          const editor = document.getElementById('parent-prompt');
+          editor.value = 'Look at this';
+          editor.dispatchEvent(new Event('input', {bubbles: true}));
+          document.getElementById('prompt-form').requestSubmit();
+          editor.value = 'Next draft';
+          editor.dispatchEvent(new Event('input', {bubbles: true}));
+        });
+        await pasteFiles(pngs.slice(0, 1));
+        await until(
+          () => document.querySelectorAll('#prompt-images img').length === 2,
+          'A new attachment did not enter the pending draft',
+        );
+        await evaluate(() => document.getElementById('abort-parent').click());
+        await until(
+          () =>
+            document.getElementById('parent-prompt').value ===
+            'Look at this\n\nNext draft',
+          'Stop did not recover the queued text alongside the newer draft',
+        );
+      } finally {
+        pendingSteering.resolve();
+        promptReplyGate = undefined;
+      }
+      await until(
+        () => !document.getElementById('send-prompt').disabled,
+        'The recovered draft did not become ready to send',
+      );
+      assert.deepEqual(
+        await evaluate(() =>
+          [...document.querySelectorAll('#prompt-images img')].map(
+            image => image.src.split(',')[1],
+          ),
+        ),
+        [pngs[0], pngs[1], pngs[0]],
+        'Stop restores both queued attachments once and keeps the newer attachment',
+      );
+
+      await evaluate(() =>
+        document.querySelector('[data-context-unit="paste-agent"]').click(),
+      );
+      await pasteFiles(pngs.slice(0, 1));
+      await until(
+        () =>
+          document.querySelectorAll('#prompt-images img').length === 1 &&
+          !document.getElementById('send-prompt').disabled,
+        'Primary agent steering was not ready to send',
+      );
+      const pendingAgentPrompt = Promise.withResolvers();
+      const pendingAgentStop = Promise.withResolvers();
+      agentPromptReplyGate = pendingAgentPrompt.promise;
+      agentAbortReplyGate = pendingAgentStop.promise;
+      try {
+        await evaluate(() => {
+          const editor = document.getElementById('parent-prompt');
+          editor.value = 'Inspect the image';
+          editor.dispatchEvent(new Event('input', {bubbles: true}));
+          document.getElementById('prompt-form').requestSubmit();
+        });
+        await until(
+          () =>
+            document
+              .getElementById('steering-message-list')
+              .textContent.includes('Inspect the image'),
+          'The primary agent did not queue the submitted prompt',
+        );
+        await evaluate(() => document.getElementById('abort-parent').click());
+        await until(
+          () => document.getElementById('steering-messages').hidden,
+          'The primary agent did not stop the queued prompt',
+        );
+        pendingAgentPrompt.resolve('Agent message cancelled');
+        await until(
+          () =>
+            document
+              .getElementById('prompt-error')
+              .textContent.includes('Agent message cancelled'),
+          'The cancelled send must reject before Stop returns the draft',
+        );
+      } finally {
+        pendingAgentPrompt.resolve();
+        pendingAgentStop.resolve();
+        agentPromptReplyGate = undefined;
+        agentAbortReplyGate = undefined;
+      }
+      await until(
+        () => !document.getElementById('send-prompt').disabled,
+        'The cancelled agent draft did not become ready to send',
+      );
+      assert.equal(
+        await evaluate(() => document.getElementById('parent-prompt').value),
+        'Inspect the image',
+        'Stop restores the cancelled submission only once',
+      );
+      assert.equal(await attachmentCount(), 1);
+      await evaluate(() =>
+        document.getElementById('prompt-form').requestSubmit(),
+      );
+      await until(
+        () => document.getElementById('prompt-images').hidden,
+        'The restored submission could not be sent again',
+      );
+      assert.deepEqual(
+        calls.findLast(
+          call =>
+            call.method === 'agentSession' && call.request.action === 'prompt',
+        ).request,
+        {
+          action: 'prompt',
+          agentId: 'paste-agent',
+          prompt: 'Inspect the image',
+          images: [{type: 'image', mimeType: 'image/png', data: pngs[0]}],
+        },
+      );
+    },
+  );
+
+  await run(
     'Main shows its submitted prompt while waiting for Pi',
     async () => {
       const workspace = hub.sessions[0];
@@ -8942,13 +9442,34 @@ async function main() {
         'New conversation folder selection did not finish',
       );
       startupOnCreate = 'startup-new-conversation';
-      await evaluate(() => {
-        document.getElementById('new-agent-name').value =
-          'Trusted conversation';
-        document.getElementById('new-agent-task').value =
-          'Inspect the trusted project';
-        document.getElementById('new-agent-create').click();
-      });
+      const opening = Promise.withResolvers();
+      creationGate = opening.promise;
+      window.setContentSize(1100, 760);
+      window.webContents.setZoomFactor(1.5);
+      await settle();
+      try {
+        await evaluate(() => {
+          document.getElementById('new-agent-name').value =
+            'Trusted conversation';
+          document.getElementById('new-agent-task').value =
+            'Inspect the trusted project';
+          document.getElementById('new-agent-create').click();
+        });
+        assert.equal(
+          await evaluate(() => {
+            const status = document.getElementById('new-agent-status');
+            return status.checkVisibility() &&
+              status.hasAttribute('data-pending')
+              ? status.textContent
+              : '';
+          }),
+          'Creating conversation…',
+        );
+        if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+          await screenshot('create-conversation-compact');
+      } finally {
+        opening.resolve();
+      }
       await until(
         () =>
           document.getElementById('extension-dialog-title').textContent ===
@@ -14130,7 +14651,7 @@ async function main() {
           select.value = id;
           select.dispatchEvent(new Event('change', {bubbles: true}));
           const roles = [
-            ['#new-session', 'backgroundColor', 'accent'],
+            ['#welcome-create', 'backgroundColor', 'accent'],
             ['#tab-conversation', 'color', 'accent'],
             ['.inspector-heading h2', 'color', 'heading'],
             [
@@ -14158,8 +14679,8 @@ async function main() {
                 property
               ],
               expected:
-                id === 'year1998' && selector === '#new-session'
-                  ? 'rgba(0, 0, 0, 0)'
+                id === 'year1998' && selector === '#welcome-create'
+                  ? 'rgb(192, 192, 192)'
                   : id === 'year1998' && role === 'heading'
                     ? 'rgb(255, 255, 255)'
                     : `rgb(${[1, 3, 5].map(offset => parseInt(colors[role].slice(offset, offset + 2), 16)).join(', ')})`,
@@ -14952,13 +15473,11 @@ async function main() {
           inspector: document.getElementById('inspector-title').textContent,
           startHidden: document.getElementById('start-session').hidden,
           start: document.getElementById('start-session').textContent,
-          openFolder: document.getElementById('new-session').textContent.trim(),
         })),
         {
           inspector: 'New session agent',
           startHidden: true,
           start: 'Reset conversation',
-          openFolder: 'Open folder',
         },
         'Replacement action is hidden while a spawned agent is selected',
       );
@@ -15317,8 +15836,18 @@ async function main() {
             welcome: document.getElementById('welcome').hidden,
             workspace: document.getElementById('factory-workspace').hidden,
             disabled: document.getElementById('send-prompt').disabled,
+            progress: document.getElementById('conversation-opening').hidden
+              ? ''
+              : document
+                  .getElementById('conversation-opening')
+                  .textContent.trim(),
           })),
-          {welcome: true, workspace: false, disabled: true},
+          {
+            welcome: true,
+            workspace: false,
+            disabled: true,
+            progress: 'Resetting conversation…',
+          },
         );
         assert.equal(
           stateRequests,
@@ -15351,6 +15880,12 @@ async function main() {
         }),
         false,
         'Reset must keep the workspace visible throughout the handoff',
+      );
+      assert.equal(
+        await evaluate(
+          () => document.getElementById('conversation-opening').hidden,
+        ),
+        true,
       );
       if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
         await screenshot('new-session-ready');
@@ -15937,11 +16472,29 @@ async function main() {
         true,
       );
       resumeError = undefined;
-      await evaluate(() => {
-        const button = document.querySelector('#session-history-list button');
-        button.click();
-        button.click();
-      });
+      const resuming = Promise.withResolvers();
+      creationGate = resuming.promise;
+      try {
+        await evaluate(() => {
+          const button = document.querySelector('#session-history-list button');
+          button.click();
+          button.click();
+        });
+        assert.equal(
+          await evaluate(() => {
+            const status = document.getElementById('session-history-status');
+            return status.checkVisibility() &&
+              status.hasAttribute('data-pending')
+              ? status.textContent
+              : '';
+          }),
+          'Opening conversation…',
+        );
+        if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+          await screenshot('resume-conversation-pending');
+      } finally {
+        resuming.resolve();
+      }
       await until(
         () =>
           document.getElementById('inspector-title').textContent ===
@@ -16085,16 +16638,61 @@ async function main() {
   );
 
   await run(
-    'Open folder creates an idle conversation and the first prompt wakes its parent',
+    'Welcome Open folder shows progress and opens an idle conversation',
     async () => {
-      await evaluate(() => document.getElementById('new-session').click());
+      hub.sessions = [];
+      hub.selectedSessionId = undefined;
+      const beforeOpening = structuredClone(hub);
+      await publish();
+      await clickPointer('#welcome-create');
       await until(
-        () => !document.getElementById('new-session').disabled,
+        () => !document.getElementById('welcome-create').disabled,
         'Cancelled picker remained busy',
       );
       assert.deepEqual(calls, [{method: 'chooseFolder'}]);
+      assert.equal(
+        await evaluate(
+          () => document.getElementById('conversation-opening').hidden,
+        ),
+        true,
+      );
       chosenFolder = directory;
-      await evaluate(() => document.getElementById('new-session').click());
+      const opening = Promise.withResolvers();
+      creationGate = opening.promise;
+      publishCreation = false;
+      stateDelay = 500;
+      const before = stateRequests;
+      window.setContentSize(1100, 760);
+      window.webContents.setZoomFactor(1.5);
+      await settle();
+      try {
+        await clickPointer('#welcome-create');
+        await until(() => {
+          const status = document.getElementById('conversation-opening');
+          return (
+            status.checkVisibility() &&
+            status.textContent.includes('Opening conversation…')
+          );
+        }, 'Opening progress was not visible on the welcome screen');
+        assert.equal(
+          await evaluate(
+            () => document.getElementById('welcome-create').disabled,
+          ),
+          true,
+        );
+        if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+          await screenshot('welcome-opening-compact');
+      } finally {
+        opening.resolve();
+      }
+      await uiOperation(
+        'Wait for the opened workspace state request',
+        async () => {
+          while (stateRequests === before)
+            await new Promise(resolve => setTimeout(resolve, 10));
+        },
+      );
+      window.webContents.send('fixture:snapshot', beforeOpening);
       await until(
         () =>
           document.getElementById('inspector-title').textContent ===
@@ -16109,11 +16707,11 @@ async function main() {
         await evaluate(() => ({
           editor: document.getElementById('parent-prompt').value,
           messages: document.querySelectorAll('#conversation > li').length,
-          dialog: !!document.getElementById('create-dialog'),
+          opening: !document.getElementById('conversation-opening').hidden,
           focused:
             document.activeElement === document.getElementById('parent-prompt'),
         })),
-        {editor: '', messages: 0, dialog: false, focused: true},
+        {editor: '', messages: 0, opening: false, focused: true},
       );
       const mode = await evaluate(async () => {
         const editor = document.getElementById('parent-prompt');
@@ -16613,6 +17211,7 @@ async function main() {
         'agent-template-instructions': 'Use the configured model.',
       });
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.getElementById('agent-templates-status').textContent ===
@@ -16698,6 +17297,7 @@ async function main() {
       );
       await fill({'agent-template-description': 'Keep this unrelated edit.'});
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.getElementById('agent-templates-status').textContent ===
@@ -16792,6 +17392,270 @@ async function main() {
         'Opening and changing folders reloads settings for the selected session',
       );
       await click('agent-templates-close');
+    },
+  );
+
+  await run(
+    'agent configurations retain drafts and confirm batch saves and discards',
+    async () => {
+      const click = id =>
+        evaluate(id => document.getElementById(id).click(), id);
+      const select = key =>
+        evaluate(
+          key => document.querySelector(`[data-template-key="${key}"]`).click(),
+          key,
+        );
+      const field = (field, value = null) =>
+        evaluate(
+          (field, value) => {
+            const input = document.getElementById(`agent-template-${field}`);
+            if (value !== null) {
+              input.value = value;
+              input.dispatchEvent(new Event('input', {bubbles: true}));
+            }
+            return input.value;
+          },
+          field,
+          value,
+        );
+      const editorOpen = () =>
+        evaluate(() => document.getElementById('agent-templates-dialog').open);
+      const dialog = () =>
+        evaluate(() => ({
+          open: document.getElementById('agent-template-confirmation').open,
+          message: document.getElementById(
+            'agent-template-confirmation-message',
+          ).textContent,
+          labels: [
+            ...document.querySelectorAll(
+              '#agent-template-confirmation-list li',
+            ),
+          ].map(item => item.textContent),
+          button: document.getElementById('agent-template-confirmation-accept')
+            .textContent,
+        }));
+      const open = async () => {
+        await click('open-agent-templates');
+        await until(
+          () => !document.getElementById('agent-template-new').disabled,
+          'Configuration editor did not load',
+        );
+      };
+      const saves = () =>
+        calls.filter(call => call.method === 'saveAgentTemplate');
+      const workspace = 'Reviewer (review) · Workspace (this machine)';
+      const repository = 'Reviewer (review) · Repository';
+      const newAgent = 'New helper (helper) · Global';
+      const labels = [workspace, repository, newAgent];
+      agentTemplates.push(
+        agentDefinition('workspace', 'review', {
+          name: 'Reviewer',
+          description: 'Saved workspace',
+        }),
+        agentDefinition('repository', 'review', {
+          name: 'Reviewer',
+          description: 'Saved repository',
+        }),
+        agentDefinition('global', 'remove', {name: 'Remove'}),
+      );
+      await open();
+      await select('workspace:review');
+      await field('description', 'Workspace draft');
+      await select('repository:review');
+      await field('description', 'Repository draft');
+      await select('builtin:plan');
+      const planDescription = await field('description');
+      await field('description', 'Changed plan');
+      await select('repository:review');
+      await select('builtin:plan');
+      assert.equal(await field('description'), 'Changed plan');
+      await field('description', planDescription);
+
+      await click('agent-template-new');
+      await field('scope', 'global');
+      await field('id', 'helper');
+      await field('name', 'New helper');
+      await select('global:remove');
+      await field('description', 'Draft to delete');
+      await click('agent-template-delete');
+      await click('agent-template-delete-cancel');
+      assert.equal(await field('description'), 'Draft to delete');
+      await click('agent-template-delete');
+      await click('agent-template-delete-confirm');
+      await until(
+        () => !document.querySelector('[data-template-key="global:remove"]'),
+        'Configuration was not deleted',
+      );
+      assert.equal(await field('description'), 'Workspace draft');
+      assert.deepEqual(saves(), []);
+
+      await click('agent-templates-close');
+      assert.deepEqual(await dialog(), {
+        open: true,
+        message:
+          'Your edits to these configurations will be lost if you close:',
+        labels,
+        button: 'Discard and close',
+      });
+      await click('agent-template-confirmation-cancel');
+      assert.equal(await field('description'), 'Workspace draft');
+
+      window.setContentSize(900, 760);
+      window.webContents.setZoomFactor(2);
+      await settle();
+      await evaluate(() => {
+        const picker = document.getElementById('agent-template-picker');
+        picker.value = [...picker.options].find(option =>
+          option.textContent.includes('New helper'),
+        ).value;
+        picker.dispatchEvent(new Event('change', {bubbles: true}));
+      });
+      assert.equal(await field('name'), 'New helper');
+      assert.equal(await field('scope'), 'global');
+      await click('agent-template-save');
+      assert.deepEqual(await dialog(), {
+        open: true,
+        message: 'You have edited these configurations:',
+        labels,
+        button: 'Save',
+      });
+      if (process.env.DESKTOP_UI_SCREENSHOT_DIR)
+        await screenshot('agent-configurations-save-confirmation-compact');
+      await click('agent-template-confirmation-cancel');
+      assert.deepEqual(saves(), []);
+      assert.equal(await field('name'), 'New helper');
+      assert.equal(
+        agentTemplates.find(item => item.key === 'repository:review')
+          .description,
+        'Saved repository',
+      );
+
+      window.setContentSize(1600, 1000);
+      window.webContents.setZoomFactor(1);
+      await settle();
+      await select('repository:review');
+      assert.equal(await field('description'), 'Repository draft');
+      templateError = 'Workspace write failed';
+      templateErrorScope = 'workspace';
+      await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
+      await until(
+        () =>
+          document.getElementById('agent-templates-status').textContent ===
+          'Saved 2 of 3 configurations.',
+        'Partial configuration save did not finish',
+      );
+      assert.match(
+        await evaluate(
+          () => document.getElementById('agent-templates-error').textContent,
+        ),
+        /Reviewer.*Workspace.*Workspace write failed/,
+      );
+      assert.deepEqual(
+        saves().map(call => [
+          call.cwd,
+          call.input.scope,
+          call.input.id,
+          call.input.sourcePath,
+        ]),
+        [
+          [
+            directory,
+            'workspace',
+            'review',
+            agentSourcePath('workspace', 'review'),
+          ],
+          [
+            directory,
+            'repository',
+            'review',
+            agentSourcePath('repository', 'review'),
+          ],
+          [directory, 'global', 'helper', undefined],
+        ],
+      );
+      assert.equal(
+        agentTemplates.find(item => item.key === 'workspace:review')
+          .description,
+        'Saved workspace',
+      );
+      assert.equal(
+        agentTemplates.find(item => item.key === 'repository:review')
+          .description,
+        'Repository draft',
+      );
+      assert.equal(
+        agentTemplates.find(item => item.key === 'global:helper').name,
+        'New helper',
+      );
+      await press('Escape');
+      const discard = await dialog();
+      assert.equal(discard.open, true, 'Escape asks about discarding drafts');
+      assert.deepEqual(discard.labels, [workspace]);
+      assert.equal(
+        await editorOpen(),
+        true,
+        'Editor stays open behind confirmation',
+      );
+      await press('Escape');
+      assert.equal((await dialog()).open, false);
+      assert.equal(
+        await editorOpen(),
+        true,
+        'Escape cancels only the confirmation',
+      );
+      await select('workspace:review');
+      assert.equal(await field('description'), 'Workspace draft');
+
+      templateError = undefined;
+      await click('agent-template-save');
+      assert.deepEqual((await dialog()).labels, [workspace]);
+      await click('agent-template-confirmation-accept');
+      await until(
+        () =>
+          document.getElementById('agent-templates-status').textContent ===
+          'Saved.',
+        'Remaining configuration was not saved',
+      );
+      assert.equal(saves().length, 4);
+      assert.equal(saves().at(-1).input.description, 'Workspace draft');
+      assert.equal(
+        agentTemplates.find(item => item.key === 'workspace:review')
+          .description,
+        'Workspace draft',
+      );
+
+      await field('description', 'Unconfirmed workspace edit');
+      chosenFolder = join(directory, 'other-project');
+      await click('agent-templates-choose-folder');
+      await until(
+        () => document.getElementById('agent-template-confirmation').open,
+        'Changing folders did not ask about unsaved changes',
+      );
+      assert.ok(calls.some(call => call.method === 'chooseFolder'));
+      assert.equal((await dialog()).button, 'Discard and change folder');
+      assert.deepEqual((await dialog()).labels, [workspace]);
+      await click('agent-template-confirmation-cancel');
+      assert.equal(await field('description'), 'Unconfirmed workspace edit');
+      assert.equal(
+        await evaluate(
+          () => document.getElementById('agent-templates-folder').textContent,
+        ),
+        directory,
+      );
+
+      await press('Escape');
+      const closeConfirmation = await dialog();
+      assert.equal(closeConfirmation.open, true);
+      assert.deepEqual(closeConfirmation.labels, [workspace]);
+      await click('agent-template-confirmation-accept');
+      assert.equal(await editorOpen(), false);
+      await open();
+      await select('workspace:review');
+      assert.equal(await field('description'), 'Workspace draft');
+      await click('agent-templates-close');
+      assert.equal((await dialog()).open, false);
+      assert.equal(saves().length, 4);
     },
   );
 
@@ -17075,6 +17939,7 @@ async function main() {
         'agent-template-description': 'Updated package review rules.',
       });
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.getElementById('agent-templates-status').textContent ===
@@ -17133,6 +17998,7 @@ async function main() {
       });
       templateError = 'Template write failed';
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document
@@ -17166,6 +18032,7 @@ async function main() {
       );
       templateError = undefined;
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.getElementById('agent-templates-status').textContent ===
@@ -17205,6 +18072,7 @@ async function main() {
           'Use the repository conventions for review.',
       });
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document
@@ -17228,6 +18096,7 @@ async function main() {
           'Use my personal workspace review preferences.',
       });
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.getElementById('agent-templates-status').textContent ===
@@ -17581,6 +18450,7 @@ async function main() {
         'agent-template-instructions': 'Use my review conventions.',
       });
       await click('agent-template-save');
+      await click('agent-template-confirmation-accept');
       await until(
         () =>
           document.querySelectorAll('.agent-template-list-item').length === 16,
@@ -17619,6 +18489,7 @@ async function main() {
           'agent-template-instructions': 'Use the exact filename.',
         });
         await click('agent-template-save');
+        await click('agent-template-confirmation-accept');
         await until(
           () =>
             document.getElementById('agent-templates-status').textContent ===

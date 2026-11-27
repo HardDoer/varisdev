@@ -1,6 +1,8 @@
 /* global document */
 
-export function initSessionHistory({api, currentFolder, opened}) {
+import {setConversationProgress} from './conversation-progress.js';
+
+export function initSessionHistory({api, currentFolder, opened, focusPrompt}) {
   const $ = id => document.getElementById(id);
   const button = $('resume-session');
   const dialog = $('session-history-dialog');
@@ -29,19 +31,20 @@ export function initSessionHistory({api, currentFolder, opened}) {
     error.hidden = true;
     close.disabled = choose.disabled = true;
     for (const item of list.querySelectorAll('button')) item.disabled = true;
-    status.textContent = 'Opening session…';
+    setConversationProgress(status, 'Opening conversation…', true);
     try {
       const result = await api.createSession({cwd, sessionId});
       if (disposed) return;
-      dialog.close();
       await opened(result.id);
+      dialog.close();
+      focusPrompt();
     } catch (problem) {
       if (!disposed) showError(problem);
     } finally {
       resuming = false;
       close.disabled = choose.disabled = false;
       for (const item of list.querySelectorAll('button')) item.disabled = false;
-      status.textContent = '';
+      setConversationProgress(status, '', false);
     }
   }
   async function load(folder) {
@@ -50,13 +53,15 @@ export function initSessionHistory({api, currentFolder, opened}) {
     $('session-history-folder').textContent = cwd;
     list.replaceChildren();
     error.hidden = true;
-    status.textContent = 'Loading sessions…';
+    setConversationProgress(status, 'Loading sessions…', true);
     try {
       const sessions = await api.listSessions(cwd);
       if (disposed || request !== revision) return;
-      status.textContent = sessions.length
-        ? ''
-        : 'No saved sessions in this folder.';
+      setConversationProgress(
+        status,
+        sessions.length ? '' : 'No saved sessions in this folder.',
+        false,
+      );
       for (const session of sessions) {
         const item = document.createElement('li');
         const action = document.createElement('button');
@@ -74,7 +79,7 @@ export function initSessionHistory({api, currentFolder, opened}) {
       }
     } catch (problem) {
       if (disposed || request !== revision) return;
-      status.textContent = '';
+      setConversationProgress(status, '', false);
       showError(problem);
     }
   }

@@ -1934,6 +1934,31 @@ dialog::backdrop {
   );
   font-size: 1rem;
 }
+.prompt-images {
+  display: flex;
+  gap: 8px;
+  overflow-x: auto;
+  max-width: 100%;
+  padding-top: 6px;
+}
+.prompt-image {
+  display: flex;
+  flex: 0 0 auto;
+  align-items: center;
+  gap: 4px;
+  padding: 3px;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.prompt-image img {
+  width: 40px;
+  height: 40px;
+  object-fit: contain;
+}
+.prompt-image button {
+  font-size: 0.75rem;
+  padding: 4px 6px;
+}
 .parent-controls .composer-actions {
   display: flex;
   justify-content: end;
@@ -2571,6 +2596,42 @@ dialog::backdrop {
   border: 0;
   background: transparent;
   color: var(--link);
+}
+#conversation-opening {
+  flex: none;
+  align-self: center;
+  max-width: 100%;
+  padding: 3px 10px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--panel);
+  color: var(--text);
+  font-size: 0.875rem;
+}
+body:has(#new-agent-dialog[open], #session-history-dialog[open])
+  #conversation-opening {
+  display: none;
+}
+.conversation-progress[data-pending]::before {
+  display: inline-block;
+  width: 0.9em;
+  height: 0.9em;
+  margin-inline-end: 0.6em;
+  border: 2px solid currentColor;
+  border-inline-end-color: transparent;
+  border-radius: 50%;
+  vertical-align: -0.08em;
+  content: '';
+}
+@media (prefers-reduced-motion: no-preference) {
+  body:not(.motion-off) .conversation-progress[data-pending]::before {
+    animation: conversation-progress-spin 0.8s linear infinite;
+  }
+}
+@keyframes conversation-progress-spin {
+  to {
+    transform: rotate(1turn);
+  }
 }
 .app-error {
   position: fixed;

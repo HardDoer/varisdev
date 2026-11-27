@@ -1,4 +1,4 @@
-/* global process, __dirname, document, window, getComputedStyle, setTimeout */
+/* global process, __dirname, document, window, getComputedStyle, setTimeout, Event */
 const assert = require('node:assert/strict');
 const {writeFileSync, mkdirSync} = require('node:fs');
 const {join, resolve} = require('node:path');
@@ -358,7 +358,6 @@ async function main() {
       project: [
         'menu-new-agent',
         'open-workspace-config',
-        'new-session',
         'start-session',
         'resume-session',
       ],
@@ -462,8 +461,16 @@ async function main() {
     () => !document.getElementById('app-menu-panel').matches(':popover-open'),
   );
   await menu();
-  await evaluate(() => document.getElementById('new-session').focus());
+  await evaluate(() => document.getElementById('menu-new-agent').focus());
   await key('Space');
+  await waitFor(() => document.getElementById('new-agent-dialog').open);
+  await evaluate(() =>
+    document.getElementById('new-agent-choose-folder').click(),
+  );
+  await waitFor(() => !document.getElementById('new-agent-create').disabled);
+  await evaluate(() =>
+    document.getElementById('new-agent-form').requestSubmit(),
+  );
   await waitFor(() => !document.getElementById('factory-workspace').hidden);
   assert.equal(chosen, 1);
   assert.equal(
@@ -480,7 +487,7 @@ async function main() {
   );
   await evaluate(() => window.pidev.setZoom(1));
   report.cases.push(
-    'outside click dismisses menu and Open folder moves actions into the inspector',
+    'outside click dismisses menu and New conversation moves actions into the inspector',
   );
 
   for (const size of [

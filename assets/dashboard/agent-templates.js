@@ -1,5 +1,7 @@
 /* global document */
 
+import {setConversationProgress} from './conversation-progress.js';
+
 const THINKING_LEVELS = new Set([
   'off',
   'minimal',
@@ -12,16 +14,62 @@ const THINKING_LEVELS = new Set([
 const AGENT_MODES = new Set(['primary', 'subagent', 'all']);
 const AGENT_CONTEXTS = new Set(['workspace', 'task']);
 const PERMISSION_EFFECTS = new Set(['allow', 'ask', 'deny']);
+const DRAFT_FIELDS = {
+  'agent-template-scope': 'scope',
+  'agent-template-id': 'id',
+  'agent-template-name': 'name',
+  'agent-template-description': 'description',
+  'agent-template-mode': 'mode',
+  'agent-template-context': 'context',
+  'agent-template-model': 'model',
+  'agent-template-thinking': 'thinkingLevel',
+  'agent-template-hidden': 'hidden',
+  'agent-template-disabled': 'disabled',
+  'agent-template-color': 'color',
+  'agent-template-steps': 'steps',
+  'agent-template-instructions': 'instructions',
+  'agent-template-permissions': 'permissions',
+};
+const DRAFT_CONFIRMATIONS = {
+  save: [
+    'Save configurations?',
+    'You have edited these configurations:',
+    'Save',
+  ],
+  close: [
+    'Close agent configurations?',
+    'Your edits to these configurations will be lost if you close:',
+    'Discard and close',
+  ],
+  folder: [
+    'Change folder?',
+    'Your edits to these configurations will be lost if you change folders:',
+    'Discard and change folder',
+  ],
+};
 
-export function initAgentTemplates({api, selected, launchCwd, opened}) {
+export function initAgentTemplates({
+  api,
+  selected,
+  launchCwd,
+  opened,
+  focusPrompt,
+}) {
   const $ = id => document.getElementById(id);
   const newButton = $('open-new-agent');
   const menuNewButton = $('menu-new-agent');
   const templatesButton = $('open-agent-templates');
   const newDialog = $('new-agent-dialog');
   const templatesDialog = $('agent-templates-dialog');
+  const confirmationDialog = $('agent-template-confirmation');
   if (!newButton || !templatesButton || !newDialog || !templatesDialog) {
-    return {render() {}, dispose() {}};
+    return {
+      render() {},
+      dispose() {},
+      async confirmCloseConfigurations() {
+        return true;
+      },
+    };
   }
 
   const listeners = [];
@@ -54,9 +102,13 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     request: 0,
     selectedKey: undefined,
     draft: undefined,
+    drafts: new Map(),
+    nextNewKey: 0,
     deleteConfirmation: false,
     operation: '',
   };
+  let resolveConfirmation;
+  let closeRequest;
 
   function listen(element, event, callback) {
     element.addEventListener(event, callback);
@@ -174,7 +226,7 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       status = 'Conversation created. Opening needs to be retried.';
     else if (created && !createState.prompted)
       status = 'Conversation created. The initial message needs to be retried.';
-    $('new-agent-status').textContent = status;
+    setConversationProgress($('new-agent-status'), status, working);
     setError($('new-agent-error'), createState.failure);
   }
   function resetCreate() {
@@ -313,6 +365,7 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       }
       createState.prompted = true;
       closeDialog(newDialog);
+      focusPrompt();
     } catch (error) {
       if (!disposed) createState.failure = errorText(error);
     } finally {
@@ -324,10 +377,28 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
   function allTemplates() {
     return templateState.data?.allTemplates || [];
   }
+  function templateByKey(key) {
+    return allTemplates().find(template => templateIdentity(template) === key);
+  }
   function selectedTemplate() {
-    return allTemplates().find(
-      template => templateIdentity(template) === templateState.selectedKey,
+    return templateByKey(templateState.selectedKey);
+  }
+  function duplicateTemplate(template) {
+    return allTemplates().some(
+      item =>
+        item !== template &&
+        item.scope === template.scope &&
+        item.id === template.id,
     );
+  }
+  function draftLabel(key, draft) {
+    const template = templateByKey(key);
+    const name = draft.name.trim() || template?.name || draft.id || 'New agent';
+    return [
+      draft.id && draft.id !== name ? `${name} (${draft.id})` : name,
+      scopeName(draft.scope),
+      ...(template && duplicateTemplate(template) ? [template.sourcePath] : []),
+    ].join(' · ');
   }
   function booleanValue(value) {
     return typeof value === 'boolean' ? String(value) : '';
@@ -378,6 +449,77 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       ? {...draft, scope: 'workspace', sourcePath: ''}
       : draft;
   }
+  function clearDrafts() {
+    templateState.selectedKey = undefined;
+    templateState.draft = undefined;
+    templateState.drafts.clear();
+    templateState.nextNewKey = 0;
+    templateState.deleteConfirmation = false;
+  }
+  function selectDraft(key) {
+    templateState.selectedKey = key;
+    const template = templateByKey(key);
+    templateState.draft =
+      templateState.drafts.get(key) ||
+      (template ? editableDraft(template) : key ? blankDraft() : undefined);
+    templateState.deleteConfirmation = false;
+  }
+  function confirmDrafts(action, labels) {
+    const [title, message, button] = DRAFT_CONFIRMATIONS[action];
+    $('agent-template-confirmation-title').textContent = title;
+    $('agent-template-confirmation-message').textContent = message;
+    $('agent-template-confirmation-list').replaceChildren(
+      ...labels.map(label => {
+        const item = document.createElement('li');
+        item.textContent = label;
+        return item;
+      }),
+    );
+    const accept = $('agent-template-confirmation-accept');
+    accept.textContent = button;
+    accept.className = action === 'save' ? 'primary-button' : 'danger-button';
+    return new Promise(resolve => {
+      resolveConfirmation = resolve;
+      confirmationDialog.showModal();
+    });
+  }
+  function finishConfirmation(accepted) {
+    const resolve = resolveConfirmation;
+    resolveConfirmation = undefined;
+    closeDialog(confirmationDialog);
+    resolve?.(accepted);
+  }
+  function pendingLabels() {
+    return [...templateState.drafts].map(([key, draft]) =>
+      draftLabel(key, draft),
+    );
+  }
+  async function confirmCloseConfigurations({
+    keepDrafts = false,
+    onPrompt,
+  } = {}) {
+    if (!templatesDialog.open || disposed) return true;
+    if (templateState.busy) return false;
+    if (!closeRequest) {
+      // A native close request can arrive during a Save or folder confirmation.
+      finishConfirmation(false);
+      const labels = pendingLabels();
+      if (labels.length) {
+        closeRequest = confirmDrafts('close', labels).finally(() => {
+          closeRequest = undefined;
+        });
+      }
+    }
+    if (closeRequest) {
+      onPrompt?.();
+      if (!(await closeRequest)) return false;
+    }
+    if (!keepDrafts && templatesDialog.open) {
+      closeDialog(templatesDialog);
+      resetTemplates();
+    }
+    return true;
+  }
   function renderModelOptions() {
     const settings = templateState.toolSettings;
     const models = new Map(
@@ -422,40 +564,68 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
         )
         .map(entry => entry.template),
     ]);
+    const working =
+      templateState.busy || templateState.loading || templateState.choosing;
+    const newDrafts = [...templateState.drafts].filter(([key]) =>
+      key.startsWith('new:'),
+    );
     const picker = $('agent-template-picker');
+    const hasSelection =
+      selectedTemplate() || templateState.drafts.has(templateState.selectedKey);
     if (picker) {
-      const placeholder = document.createElement('option');
-      placeholder.value = '';
-      placeholder.textContent = templateState.draft
-        ? 'New agent'
-        : 'Select an agent';
+      const optionFor = (key, text) => {
+        const option = document.createElement('option');
+        option.value = key;
+        option.textContent = text;
+        return option;
+      };
+      const placeholder = optionFor(
+        '',
+        templateState.draft ? 'New agent' : 'Select an agent',
+      );
       placeholder.disabled = true;
       picker.replaceChildren(
         placeholder,
+        ...newDrafts.map(([key, draft]) =>
+          optionFor(key, `${draftLabel(key, draft)} · Unsaved`),
+        ),
         ...scopedTemplates.flatMap(([scope, scoped]) =>
           scoped.map(template => {
-            const option = document.createElement('option');
-            option.value = templateIdentity(template);
-            const duplicate = templates.some(
-              item =>
-                item !== template &&
-                item.scope === template.scope &&
-                item.id === template.id,
+            const key = templateIdentity(template);
+            return optionFor(
+              key,
+              [
+                templateName(template),
+                scopeName(scope),
+                ...(duplicateTemplate(template) ? [template.sourcePath] : []),
+                ...(templateState.drafts.has(key) ? ['Unsaved'] : []),
+              ].join(' · '),
             );
-            option.textContent = [
-              templateName(template),
-              scopeName(scope),
-              ...(duplicate ? [template.sourcePath] : []),
-            ].join(' · ');
-            return option;
           }),
         ),
       );
-      picker.value = templateState.selectedKey || '';
-      picker.disabled =
-        templateState.busy || templateState.loading || templateState.choosing;
+      picker.value = hasSelection ? templateState.selectedKey : '';
+      picker.disabled = working;
     }
     const nodes = [];
+    if (newDrafts.length) {
+      const heading = document.createElement('h4');
+      heading.textContent = 'Unsaved new configurations';
+      nodes.push(heading);
+      for (const [key, draft] of newDrafts) {
+        const button = document.createElement('button');
+        button.type = 'button';
+        button.className = 'agent-template-list-item';
+        button.dataset.templateIdentity = key;
+        const active = key === templateState.selectedKey;
+        button.classList.toggle('selected', active);
+        button.setAttribute('aria-pressed', String(active));
+        button.disabled = working;
+        button.textContent = draftLabel(key, draft);
+        button.addEventListener('click', () => openDraft(key));
+        nodes.push(button);
+      }
+    }
     for (const [scope, scoped] of scopedTemplates) {
       if (!scoped.length) continue;
       const heading = document.createElement('h4');
@@ -466,12 +636,12 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
         button.type = 'button';
         button.className = 'agent-template-list-item';
         button.dataset.templateKey = templateKey(template);
-        button.dataset.templateIdentity = templateIdentity(template);
-        const active = templateIdentity(template) === templateState.selectedKey;
+        const key = templateIdentity(template);
+        button.dataset.templateIdentity = key;
+        const active = key === templateState.selectedKey;
         button.classList.toggle('selected', active);
         button.setAttribute('aria-pressed', String(active));
-        button.disabled =
-          templateState.busy || templateState.loading || templateState.choosing;
+        button.disabled = working;
         const nameRow = document.createElement('span');
         nameRow.className = 'agent-template-list-name';
         if (/^#[0-9a-f]{6}$/i.test(template.color || '')) {
@@ -493,14 +663,7 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
           description.textContent = template.description;
           button.append(description);
         }
-        if (
-          templates.some(
-            item =>
-              item !== template &&
-              item.scope === template.scope &&
-              item.id === template.id,
-          )
-        ) {
+        if (duplicateTemplate(template)) {
           const source = document.createElement('small');
           source.className = 'mono';
           source.textContent = template.sourcePath;
@@ -515,6 +678,7 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
               : '',
           template.hidden ? 'Hidden' : '',
           template.disabled ? 'Disabled' : '',
+          templateState.drafts.has(key) ? 'Unsaved' : '',
         ].filter(Boolean);
         if (profile.length) {
           const status = document.createElement('small');
@@ -540,12 +704,13 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
           override.textContent = `Customized in ${scopeReference(higherScope)}`;
           button.append(override);
         }
-        button.addEventListener('click', () => selectTemplate(template));
+        button.addEventListener('click', () => openDraft(key));
         nodes.push(button);
       }
     }
     $('agent-template-list').replaceChildren(...nodes);
-    $('agent-template-list-empty').hidden = templates.length > 0;
+    $('agent-template-list-empty').hidden =
+      templates.length > 0 || newDrafts.length > 0;
   }
   function draftSourcePath() {
     const draft = templateState.draft;
@@ -561,57 +726,18 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     form.hidden = !draft;
     $('agent-template-editor-empty').hidden = Boolean(draft);
     if (!draft) return;
-    $('agent-template-scope').value = draft.scope;
-    $('agent-template-id').value = draft.id;
-    $('agent-template-name').value = draft.name;
-    $('agent-template-description').value = draft.description;
-    $('agent-template-mode').value = AGENT_MODES.has(draft.mode)
-      ? draft.mode
-      : '';
-    $('agent-template-context').value = AGENT_CONTEXTS.has(draft.context)
-      ? draft.context
-      : '';
-    $('agent-template-context-note').hidden = draft.context !== 'task';
-    $('agent-template-model').value = draft.model;
-    $('agent-template-thinking').value = THINKING_LEVELS.has(
-      draft.thinkingLevel,
-    )
-      ? draft.thinkingLevel
-      : '';
-    $('agent-template-hidden').value = draft.hidden;
-    $('agent-template-disabled').value = draft.disabled;
-    $('agent-template-color').value = draft.color;
-    $('agent-template-steps').value = draft.steps;
-    $('agent-template-instructions').value = draft.instructions;
-    $('agent-template-permissions').value = draft.permissions;
-    const color = $('agent-template-color-indicator');
-    const validColor = /^#[0-9a-f]{6}$/i.test(draft.color);
-    color.style.backgroundColor = validColor ? draft.color : '';
-    color.classList.toggle('empty', !validColor);
-    $('agent-template-source').textContent =
-      draftSourcePath() || 'Available after choosing a folder';
     const selected = selectedTemplate();
     const existing = Boolean(selected && selected.scope !== 'builtin');
-    const working = templateState.busy || templateState.loading;
-    $('agent-template-scope').disabled = working || existing;
-    $('agent-template-id').disabled = working || existing;
-    for (const id of [
-      'agent-template-name',
-      'agent-template-description',
-      'agent-template-mode',
-      'agent-template-context',
-      'agent-template-model',
-      'agent-template-thinking',
-      'agent-template-hidden',
-      'agent-template-disabled',
-      'agent-template-color',
-      'agent-template-steps',
-      'agent-template-instructions',
-      'agent-template-permissions',
-    ])
+    const working =
+      templateState.busy || templateState.loading || templateState.choosing;
+    for (const [id, field] of Object.entries(DRAFT_FIELDS)) {
+      $(id).value = draft[field];
       $(id).disabled = working;
-    $('agent-template-model').disabled = working || !templateState.toolSettings;
-    $('agent-template-save').disabled = working || !templateState.cwd;
+    }
+    $('agent-template-scope').disabled ||= existing;
+    $('agent-template-id').disabled ||= existing;
+    $('agent-template-model').disabled ||= !templateState.toolSettings;
+    renderDraftDetails();
     $('agent-template-delete').hidden =
       !existing || templateState.deleteConfirmation;
     $('agent-template-delete').disabled = working;
@@ -619,6 +745,22 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       !existing || !templateState.deleteConfirmation;
     $('agent-template-delete-cancel').disabled = working;
     $('agent-template-delete-confirm').disabled = working;
+  }
+  function renderDraftDetails() {
+    const draft = templateState.draft;
+    const color = $('agent-template-color-indicator');
+    const validColor = /^#[0-9a-f]{6}$/i.test(draft.color);
+    color.style.backgroundColor = validColor ? draft.color : '';
+    color.classList.toggle('empty', !validColor);
+    $('agent-template-context-note').hidden = draft.context !== 'task';
+    $('agent-template-source').textContent =
+      draftSourcePath() || 'Available after choosing a folder';
+    $('agent-template-save').disabled =
+      !templateState.drafts.size ||
+      !templateState.cwd ||
+      templateState.busy ||
+      templateState.loading ||
+      templateState.choosing;
   }
   function renderDiagnostics() {
     const diagnostics = templateState.data?.diagnostics || [];
@@ -663,6 +805,16 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     renderModelOptions();
     renderDraft();
   }
+  function restoreTemplateFocus() {
+    if (
+      templatesDialog.open &&
+      !confirmationDialog.open &&
+      !templatesDialog.contains(document.activeElement)
+    )
+      $(
+        templateState.draft ? 'agent-template-name' : 'agent-template-new',
+      ).focus({preventScroll: true});
+  }
   function resetTemplates() {
     templateState.request++;
     templateState.cwd = '';
@@ -674,9 +826,7 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     templateState.choosing = false;
     templateState.failure = '';
     templateState.message = '';
-    templateState.selectedKey = undefined;
-    templateState.draft = undefined;
-    templateState.deleteConfirmation = false;
+    clearDrafts();
     templateState.operation = '';
     renderTemplates();
   }
@@ -706,14 +856,6 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       templateState.modelFailure = models.error
         ? `Could not load agent models: ${models.error}`
         : '';
-      if (templateState.selectedKey) {
-        const updated = selectedTemplate();
-        if (updated) templateState.draft = editableDraft(updated);
-        else {
-          templateState.selectedKey = undefined;
-          templateState.draft = undefined;
-        }
-      }
     } catch (error) {
       if (!disposed && request === templateState.request)
         templateState.failure = errorText(error);
@@ -742,6 +884,9 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
       !api?.chooseFolder
     )
       return;
+    const request = ++templateState.request;
+    const current = () =>
+      !disposed && request === templateState.request && templatesDialog.open;
     templateState.choosing = true;
     templateState.failure = '';
     templateState.message = '';
@@ -749,68 +894,63 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     let changed = false;
     try {
       const cwd = await api.chooseFolder();
-      if (disposed || !templatesDialog.open || !cwd) return;
+      if (!current() || closeRequest || !cwd || cwd === templateState.cwd)
+        return;
+      const labels = pendingLabels();
+      if (labels.length && !(await confirmDrafts('folder', labels))) return;
+      if (!current()) return;
       templateState.cwd = cwd;
       templateState.data = undefined;
-      templateState.selectedKey = undefined;
-      templateState.draft = undefined;
-      templateState.deleteConfirmation = false;
+      clearDrafts();
       changed = true;
     } catch (error) {
-      if (!disposed) templateState.failure = errorText(error);
+      if (current()) templateState.failure = errorText(error);
     } finally {
-      templateState.choosing = false;
-      if (!disposed) renderTemplates();
+      if (current()) {
+        templateState.choosing = false;
+        renderTemplates();
+        restoreTemplateFocus();
+      }
     }
-    if (changed && !disposed && templatesDialog.open) await loadTemplates();
+    if (changed) {
+      await loadTemplates();
+      restoreTemplateFocus();
+    }
   }
-  function selectTemplate(template) {
-    if (templateState.busy) return;
-    templateState.selectedKey = templateIdentity(template);
-    templateState.draft = editableDraft(template);
-    templateState.deleteConfirmation = false;
-    templateState.failure = '';
+  function openDraft(key, focusField = 'name') {
+    if (templateState.busy || templateState.loading || templateState.choosing)
+      return;
+    selectDraft(key);
     templateState.message = '';
     renderTemplates();
-    $('agent-template-name').focus();
+    $(`agent-template-${focusField}`).focus();
   }
   function createTemplate() {
-    if (templateState.busy || !templateState.cwd) return;
-    templateState.selectedKey = undefined;
-    templateState.draft = blankDraft();
-    templateState.deleteConfirmation = false;
-    templateState.failure = '';
-    templateState.message = '';
-    renderTemplates();
-    $('agent-template-id').focus();
+    if (!templateState.cwd) return;
+    openDraft(`new:${++templateState.nextNewKey}`, 'id');
   }
-  function readDraft() {
-    if (!templateState.draft) return;
-    templateState.draft = {
-      ...templateState.draft,
-      scope: $('agent-template-scope').value,
-      id: $('agent-template-id').value,
-      name: $('agent-template-name').value,
-      description: $('agent-template-description').value,
-      mode: $('agent-template-mode').value,
-      context: $('agent-template-context').value,
-      model: $('agent-template-model').value,
-      thinkingLevel: $('agent-template-thinking').value,
-      hidden: $('agent-template-hidden').value,
-      disabled: $('agent-template-disabled').value,
-      color: $('agent-template-color').value,
-      steps: $('agent-template-steps').value,
-      instructions: $('agent-template-instructions').value,
-      permissions: $('agent-template-permissions').value,
-    };
-    const color = $('agent-template-color-indicator');
-    const validColor = /^#[0-9a-f]{6}$/i.test(templateState.draft.color);
-    color.style.backgroundColor = validColor ? templateState.draft.color : '';
-    color.classList.toggle('empty', !validColor);
-    $('agent-template-context-note').hidden =
-      templateState.draft.context !== 'task';
-    $('agent-template-source').textContent =
-      draftSourcePath() || 'Available after choosing a folder';
+  function readDraft(event) {
+    const {selectedKey: key, draft: previous, drafts} = templateState;
+    if (!previous || resolveConfirmation || event.target.disabled) return;
+    const field = DRAFT_FIELDS[event.target.id];
+    const value = event.target.value;
+    if (previous[field] === value) return;
+    const template = selectedTemplate();
+    const baseline = template ? editableDraft(template) : blankDraft();
+    const draft = {...previous, [field]: value};
+    templateState.draft = draft;
+    const wasDirty = drafts.has(key);
+    const isDirty = Object.keys(baseline).some(
+      field => draft[field] !== baseline[field],
+    );
+    if (isDirty) drafts.set(key, draft);
+    else drafts.delete(key);
+    if (
+      wasDirty !== isDirty ||
+      (!template && ['scope', 'id', 'name'].includes(field))
+    )
+      renderTemplateList();
+    renderDraftDetails();
   }
   function optionalBoolean(value, label) {
     if (value === '') return undefined;
@@ -871,87 +1011,123 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
     else templates[index] = saved;
     templateState.data = {...current, allTemplates: templates};
   }
-  async function saveTemplate(event) {
+  function draftInput(draft) {
+    const {scope, id} = draft;
+    const color = draft.color.trim();
+    if (!id) throw new Error('ID is required.');
+    if (draft.mode && !AGENT_MODES.has(draft.mode))
+      throw new Error('Mode must be primary, subagent, or all.');
+    if (draft.context && !AGENT_CONTEXTS.has(draft.context))
+      throw new Error('Context must be workspace or task.');
+    if (draft.thinkingLevel && !THINKING_LEVELS.has(draft.thinkingLevel))
+      throw new Error('Choose a listed thinking level.');
+    if (color && !/^#[0-9a-f]{6}$/i.test(color))
+      throw new Error('Color must be a six-digit hex value such as #ff6b6b.');
+    const steps = optionalSteps(draft.steps);
+    const permissions = optionalPermissions(draft.permissions);
+    const hidden = optionalBoolean(draft.hidden, 'Visibility');
+    const disabled = optionalBoolean(draft.disabled, 'Availability');
+    return {
+      scope,
+      id,
+      ...(draft.sourcePath ? {sourcePath: draft.sourcePath} : {}),
+      ...(draft.name.trim() ? {name: draft.name.trim()} : {}),
+      ...(draft.description.trim()
+        ? {description: draft.description.trim()}
+        : {}),
+      ...(draft.mode ? {mode: draft.mode} : {}),
+      ...(draft.context ? {context: draft.context} : {}),
+      ...(draft.model.trim() ? {model: draft.model.trim()} : {}),
+      ...(draft.thinkingLevel ? {thinkingLevel: draft.thinkingLevel} : {}),
+      ...(hidden !== undefined ? {hidden} : {}),
+      ...(disabled !== undefined ? {disabled} : {}),
+      ...(color ? {color} : {}),
+      ...(steps !== undefined ? {steps} : {}),
+      ...(draft.instructions.trim()
+        ? {instructions: draft.instructions.trim()}
+        : {}),
+      ...(permissions !== undefined ? {permissions} : {}),
+    };
+  }
+  function saveDestination(input) {
+    const directory = templateDirectory(templateState.data, input.scope);
+    const path = input.sourcePath || pathIn(directory, input.id);
+    if (/^(?:[a-z]:[\\/]|\\\\)/i.test(path))
+      return path.replaceAll('\\', '/').toLowerCase();
+    return path || `${input.scope}:${input.id}`;
+  }
+  async function saveTemplates(event) {
     event.preventDefault();
     if (
+      disposed ||
+      resolveConfirmation ||
       templateState.busy ||
       templateState.loading ||
+      templateState.choosing ||
       !templateState.cwd ||
-      !templateState.draft
+      !templateState.drafts.size
     )
       return;
-    readDraft();
-    const draft = templateState.draft;
-    let input;
-    try {
-      const id = draft.id;
-      const color = draft.color.trim();
-      if (!id) throw new Error('ID is required.');
-      if (draft.mode && !AGENT_MODES.has(draft.mode))
-        throw new Error('Mode must be primary, subagent, or all.');
-      if (draft.context && !AGENT_CONTEXTS.has(draft.context))
-        throw new Error('Context must be workspace or task.');
-      if (color && !/^#[0-9a-f]{6}$/i.test(color))
-        throw new Error('Color must be a six-digit hex value such as #ff6b6b.');
-      const steps = optionalSteps(draft.steps);
-      const permissions = optionalPermissions(draft.permissions);
-      const hidden = optionalBoolean(draft.hidden, 'Visibility');
-      const disabled = optionalBoolean(draft.disabled, 'Availability');
-      const selected = selectedTemplate();
-      const sourcePath =
-        selected &&
-        selected.scope !== 'builtin' &&
-        selected.scope === draft.scope &&
-        selected.id === id
-          ? selected.sourcePath
-          : undefined;
-      input = {
-        scope: draft.scope,
-        id,
-        ...(sourcePath ? {sourcePath} : {}),
-        ...(draft.name.trim() ? {name: draft.name.trim()} : {}),
-        ...(draft.description.trim()
-          ? {description: draft.description.trim()}
-          : {}),
-        ...(draft.mode ? {mode: draft.mode} : {}),
-        ...(draft.context ? {context: draft.context} : {}),
-        ...(draft.model.trim() ? {model: draft.model.trim()} : {}),
-        ...(draft.thinkingLevel ? {thinkingLevel: draft.thinkingLevel} : {}),
-        ...(hidden !== undefined ? {hidden} : {}),
-        ...(disabled !== undefined ? {disabled} : {}),
-        ...(color ? {color} : {}),
-        ...(steps !== undefined ? {steps} : {}),
-        ...(draft.instructions.trim()
-          ? {instructions: draft.instructions.trim()}
-          : {}),
-        ...(permissions !== undefined ? {permissions} : {}),
-      };
-    } catch (error) {
-      templateState.failure = errorText(error);
-      templateState.message = '';
-      renderTemplates();
-      return;
+    const entries = [];
+    const destinations = new Map();
+    for (const [key, draft] of templateState.drafts) {
+      const label = draftLabel(key, draft);
+      try {
+        const input = draftInput(draft);
+        const destination = saveDestination(input);
+        const other = destinations.get(destination);
+        if (other)
+          throw new Error(
+            `This draft and ${other} would save to the same file.`,
+          );
+        destinations.set(destination, label);
+        entries.push({key, label, input});
+      } catch (error) {
+        templateState.failure = `${label}: ${errorText(error)}`;
+        templateState.message = '';
+        renderTemplates();
+        return;
+      }
     }
+    if (
+      !(await confirmDrafts(
+        'save',
+        entries.map(entry => entry.label),
+      )) ||
+      disposed
+    )
+      return;
     templateState.busy = true;
     templateState.operation = 'save';
     templateState.failure = '';
     templateState.message = '';
     renderTemplates();
-    try {
-      const saved = await api.saveAgentTemplate(templateState.cwd, input);
-      if (disposed) return;
-      updateSavedTemplate(saved);
-      templateState.selectedKey = templateIdentity(saved);
-      templateState.draft = draftFrom(saved);
-      templateState.deleteConfirmation = false;
-      templateState.message = 'Saved.';
-    } catch (error) {
-      if (!disposed) templateState.failure = errorText(error);
-    } finally {
-      templateState.busy = false;
-      templateState.operation = '';
-      if (!disposed) renderTemplates();
+    const failures = [];
+    let selection = templateState.selectedKey;
+    for (const {key, label, input} of entries) {
+      try {
+        const saved = await api.saveAgentTemplate(templateState.cwd, input);
+        if (disposed) return;
+        updateSavedTemplate(saved);
+        templateState.drafts.delete(key);
+        if (selection === key) selection = templateIdentity(saved);
+      } catch (error) {
+        if (disposed) return;
+        failures.push(`${label}: ${errorText(error)}`);
+      }
     }
+    selectDraft(selection);
+    const saved = entries.length - failures.length;
+    templateState.failure = failures.join('\n');
+    templateState.message = !failures.length
+      ? 'Saved.'
+      : saved
+        ? `Saved ${saved} of ${entries.length} configurations.`
+        : '';
+    templateState.busy = false;
+    templateState.operation = '';
+    renderTemplates();
+    restoreTemplateFocus();
   }
   function askDeleteTemplate() {
     if (
@@ -992,16 +1168,18 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
           item => templateIdentity(item) !== templateIdentity(template),
         ),
       };
-      templateState.selectedKey = undefined;
-      templateState.draft = undefined;
-      templateState.deleteConfirmation = false;
+      templateState.drafts.delete(templateIdentity(template));
+      selectDraft(templateState.drafts.keys().next().value);
       templateState.message = 'Deleted.';
     } catch (error) {
       if (!disposed) templateState.failure = errorText(error);
     } finally {
       templateState.busy = false;
       templateState.operation = '';
-      if (!disposed) renderTemplates();
+      if (!disposed) {
+        renderTemplates();
+        restoreTemplateFocus();
+      }
     }
   }
 
@@ -1032,23 +1210,44 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
   listen($('new-agent-form'), 'submit', submitCreate);
 
   listen(templatesButton, 'click', () => void openTemplates());
-  listen($('agent-templates-close'), 'click', () => {
-    if (!templateState.busy) closeDialog(templatesDialog);
-  });
-  listen(templatesDialog, 'keydown', event => {
-    if (event.key !== 'Escape' || event.isComposing) return;
-    // Keep Escape from also dismissing Agent settings underneath.
+  const closeTemplates = () => void confirmCloseConfigurations();
+  const cancelConfirmation = () => finishConfirmation(false);
+  listen($('agent-templates-close'), 'click', closeTemplates);
+  for (const [dialog, cancel] of [
+    [templatesDialog, closeTemplates],
+    [confirmationDialog, cancelConfirmation],
+  ]) {
+    listen(dialog, 'cancel', event => {
+      event.preventDefault();
+      cancel();
+    });
+  }
+  listen(document, 'keydown', event => {
+    if (event.key !== 'Escape' || event.isComposing || event.defaultPrevented)
+      return;
+    if (!templatesDialog.open) return;
+    const dialog = confirmationDialog.open
+      ? confirmationDialog
+      : templatesDialog;
+    const focusedDialog = event.target.closest?.('dialog:modal');
+    // Disabling a focused control during a write can send Escape to the page.
+    if (
+      focusedDialog
+        ? focusedDialog !== dialog
+        : document.querySelector(
+            'dialog:modal:not(#tool-settings-dialog, #agent-templates-dialog, #agent-template-confirmation)',
+          )
+    )
+      return;
     event.preventDefault();
-    event.stopPropagation();
-    if (!templateState.busy) closeDialog(templatesDialog);
+    if (event.repeat) return;
+    if (confirmationDialog.open) cancelConfirmation();
+    else closeTemplates();
   });
-  listen(templatesDialog, 'cancel', event => {
-    event.preventDefault();
-    if (!templateState.busy) closeDialog(templatesDialog);
-  });
-  listen(templatesDialog, 'close', () => {
-    if (!templatesDialog.open) resetTemplates();
-  });
+  listen($('agent-template-confirmation-cancel'), 'click', cancelConfirmation);
+  listen($('agent-template-confirmation-accept'), 'click', () =>
+    finishConfirmation(true),
+  );
   listen(
     $('agent-templates-choose-folder'),
     'click',
@@ -1057,29 +1256,12 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
   listen($('agent-template-new'), 'click', createTemplate);
   if ($('agent-template-picker')) {
     listen($('agent-template-picker'), 'change', event => {
-      const template = allTemplates().find(
-        item => templateIdentity(item) === event.target.value,
-      );
-      if (template) selectTemplate(template);
+      const key = event.target.value;
+      if (key) openDraft(key);
     });
   }
-  listen($('agent-template-form'), 'submit', saveTemplate);
-  for (const id of [
-    'agent-template-scope',
-    'agent-template-id',
-    'agent-template-name',
-    'agent-template-description',
-    'agent-template-mode',
-    'agent-template-context',
-    'agent-template-model',
-    'agent-template-thinking',
-    'agent-template-hidden',
-    'agent-template-disabled',
-    'agent-template-color',
-    'agent-template-steps',
-    'agent-template-instructions',
-    'agent-template-permissions',
-  ]) {
+  listen($('agent-template-form'), 'submit', saveTemplates);
+  for (const id of Object.keys(DRAFT_FIELDS)) {
     listen($(id), 'input', readDraft);
     if ($(id).tagName === 'SELECT') listen($(id), 'change', readDraft);
   }
@@ -1096,11 +1278,14 @@ export function initAgentTemplates({api, selected, launchCwd, opened}) {
   resetTemplates();
   return {
     render: renderAvailability,
+    confirmCloseConfigurations,
     dispose() {
       disposed = true;
       createState.request++;
       createState.recentRequest++;
       templateState.request++;
+      finishConfirmation(false);
+      clearDrafts();
       for (const remove of listeners) remove();
       closeDialog(newDialog);
       closeDialog(templatesDialog);

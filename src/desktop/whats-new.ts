@@ -6,6 +6,15 @@ export interface DesktopWhatsNewState {
 }
 
 const releases = new Map<string, readonly string[]>([
+  [
+    '3.1.0',
+    [
+      'Paste one or more images into the conversation prompt.',
+      'See progress while opening, resuming, or resetting a conversation.',
+      'Removed the duplicate Open folder action from the Workspaces menu.',
+      'Edit several agent configurations, then review the list before saving or discarding your changes.',
+    ],
+  ],
   ['3.0.5', ['Clearer instructions for agents waiting on delegated work.']],
   ['3.0.4', ['Clearer instructions for agents waiting on delegated work.']],
   [

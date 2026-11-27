@@ -17,6 +17,36 @@ async function invoke(channel, ...args) {
 contextBridge.exposeInMainWorld('pidev', {
   desktopCommand: (action, input) =>
     invoke('pidev:desktop-command', action, input),
+  onCloseConfigurations(confirm, closing, onError) {
+    const confirmListener = async (_event, id) => {
+      const showPrompt = () =>
+        ipcRenderer.send('varisdev:show-close-confirmation', id);
+      let accepted = false;
+      try {
+        accepted = (await confirm(showPrompt)) === true;
+      } catch (error) {
+        onError(error);
+      } finally {
+        await invoke('varisdev:answer-close-confirmation', id, accepted).catch(
+          onError,
+        );
+      }
+    };
+    const closingListener = () => closing();
+    ipcRenderer.on('varisdev:confirm-close-configurations', confirmListener);
+    ipcRenderer.on('varisdev:closing-configurations', closingListener);
+    ipcRenderer.send('varisdev:register-close-confirmation');
+    return () => {
+      ipcRenderer.removeListener(
+        'varisdev:confirm-close-configurations',
+        confirmListener,
+      );
+      ipcRenderer.removeListener(
+        'varisdev:closing-configurations',
+        closingListener,
+      );
+    };
+  },
   getZoom: () => webFrame.getZoomFactor(),
   setZoom: factor => {
     if (!Number.isFinite(factor) || factor < 0.25 || factor > 5)

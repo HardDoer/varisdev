@@ -1,12 +1,18 @@
 import assert from 'node:assert/strict';
 import {EventEmitter} from 'node:events';
+import {accessSync, constants, statSync} from 'node:fs';
 import {mkdir, mkdtemp, readFile, rm, stat, writeFile} from 'node:fs/promises';
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {test, type TestContext} from 'node:test';
 import vm from 'node:vm';
 import ts from 'typescript';
-import {publicUpdateStatus} from '../src/desktop/updates.ts';
+import {
+  publicUpdateStatus,
+  requireUpdateRestart,
+  updateMessage,
+  updateRestartCommand,
+} from '../src/desktop/updates.ts';
 import {releaseURL} from '../src/runtime/distribution.mjs';
 import {RuntimeManager, type UpdateStatus} from '../src/runtime/manager.ts';
 
@@ -135,25 +141,38 @@ async function desktopLifecycle(
       pieces.push(statement.getText(parsed));
     if (!ts.isFunctionDeclaration(statement)) continue;
     const name = statement.name?.text;
-    if (name && ['isLocalPage', 'trusted', 'handle', 'shutdown'].includes(name))
+    if (
+      name &&
+      [
+        'isLocalPage',
+        'trusted',
+        'handle',
+        'showWindow',
+        'finishCloseConfirmation',
+        'sendConfigurationClose',
+        'confirmCloseConfigurations',
+        'restartForUpdate',
+        'shutdown',
+      ].includes(name)
+    )
       pieces.push(statement.getText(parsed));
-    const handler = statement.body?.statements.find(item =>
-      item
-        .getText(parsed)
-        .startsWith(
-          name === 'createWindow'
-            ? "mainWindow.on('close',"
-            : "handle('varisdev:install-update',",
-        ),
-    );
-    if (handler && ['createWindow', 'installHandlers'].includes(name!))
-      pieces.push(handler.getText(parsed));
+    for (const item of statement.body?.statements ?? []) {
+      const body = item.getText(parsed);
+      if (
+        (name === 'createWindow' &&
+          body.startsWith("mainWindow.on('close',")) ||
+        (name === 'installHandlers' &&
+          [
+            "ipcMain.on('varisdev:register-close-confirmation',",
+            "ipcMain.on('varisdev:show-close-confirmation',",
+            "handle('varisdev:answer-close-confirmation',",
+            "handle('varisdev:install-update',",
+            "handle('varisdev:restart-update',",
+          ].some(prefix => body.startsWith(prefix)))
+      )
+        pieces.push(body);
+    }
   }
-  assert.equal(
-    pieces.length,
-    8,
-    'Load the production quit and update adapters',
-  );
 
   const exited = deferred();
   const closingSessions = deferred();
@@ -175,14 +194,23 @@ async function desktopLifecycle(
   const window = new EventEmitter();
   const pageUrl = new URL('file:///varisdev/index.html');
   const updates: UpdateStatus[] = [];
+  const closeRequests: number[] = [];
   const errors: unknown[][] = [];
   let updateUnsubscribes = 0;
+  let committedConfigurationsClose = 0;
+  let relaunches = 0;
   const webContents = {
     mainFrame: {url: pageUrl.href},
     isDestroyed: () => false,
-    send: (channel: string, status: UpdateStatus) => {
-      assert.equal(channel, 'varisdev:update-status');
-      updates.push(status);
+    send: (channel: string, value: unknown) => {
+      if (channel === 'varisdev:confirm-close-configurations')
+        closeRequests.push(value as number);
+      else if (channel === 'varisdev:closing-configurations')
+        committedConfigurationsClose++;
+      else {
+        assert.equal(channel, 'varisdev:update-status');
+        updates.push(value as UpdateStatus);
+      }
     },
   };
   let hidden = false;
@@ -193,17 +221,28 @@ async function desktopLifecycle(
     hide: () => {
       hidden = true;
     },
+    show: () => {
+      hidden = false;
+    },
+    focus: () => {},
+    isMinimized: () => false,
   });
   const handlers = new Map<
     string,
-    (event: unknown) => Promise<{ok: boolean; value?: {phase: string}}>
+    (
+      event: unknown,
+      ...args: unknown[]
+    ) => Promise<{ok: boolean; value?: {phase: string}}>
   >();
+  const sender = {sender: webContents, senderFrame: webContents.mainFrame};
+  const ipcMain = new EventEmitter();
   let sessionCloses = 0;
   let snapshotDisposals = 0;
   const context = {
-    app,
+    app: Object.assign(app, {relaunch: () => relaunches++}),
     mainWindow: window,
     runtime: {
+      status: () => runtime.status(),
       update: () => runtime.update(),
       waitForUpdate: () => runtime.waitForUpdate(),
       subscribe: (listener: (status: UpdateStatus) => void) => {
@@ -217,14 +256,28 @@ async function desktopLifecycle(
     pageUrl,
     URL,
     publicUpdateStatus,
-    ipcMain: {
+    requireUpdateRestart,
+    updateMessage,
+    updateRestartCommand,
+    accessSync,
+    statSync,
+    constants,
+    installRoot: process.cwd(),
+    process: {
+      env: {VARISDEV_NODE_EXECUTABLE: process.execPath},
+      execPath: process.execPath,
+    },
+    ipcMain: Object.assign(ipcMain, {
       handle: (channel: string, action: (event: unknown) => Promise<never>) =>
         handlers.set(channel, action),
-    },
+    }),
     shuttingDown: false,
     cleanupFinished: false,
     restarting: false,
-    snapshotDelivery: {dispose: () => snapshotDisposals++},
+    closeConfirmationReady: false,
+    closeConfirmationId: 0,
+    closeConfirmation: undefined,
+    snapshotDelivery: {refresh: () => {}, dispose: () => snapshotDisposals++},
     updateTimer: undefined,
     sessionActions: new Set(),
     sessionOperations: 0,
@@ -240,11 +293,13 @@ async function desktopLifecycle(
       },
     },
     terminals: {dispose: () => {}},
-    accounts: {dispose: async () => {}},
+    accounts: {snapshot: () => ({}), dispose: async () => {}},
     agentHistoryMaintenance: undefined,
     requests: {disconnect: () => {}},
     console: {error: (...args: unknown[]) => errors.push(args)},
     hub: {
+      deliverySnapshot: () => ({sessions: []}),
+      restartSnapshots: () => [],
       close: async () => {
         sessionCloses++;
         closingSessions.resolve();
@@ -279,11 +334,23 @@ async function desktopLifecycle(
     trayDisposed: () => trayDisposed,
     sessionCloses: () => sessionCloses,
     snapshotDisposals: () => snapshotDisposals,
-    install: () =>
-      handlers.get('varisdev:install-update')!({
-        sender: webContents,
-        senderFrame: webContents.mainFrame,
-      }),
+    closeRequests,
+    committedConfigurationsClose: () => committedConfigurationsClose,
+    relaunches: () => relaunches,
+    registerConfirmation: () =>
+      ipcMain.emit('varisdev:register-close-confirmation', sender),
+    answerConfirmation: (
+      requestId: number,
+      accepted: boolean,
+      trusted = true,
+    ) =>
+      handlers.get('varisdev:answer-close-confirmation')!(
+        trusted ? sender : {...sender, senderFrame: {}},
+        requestId,
+        accepted,
+      ),
+    install: () => handlers.get('varisdev:install-update')!(sender),
+    restart: () => handlers.get('varisdev:restart-update')!(sender),
   };
 }
 
@@ -296,6 +363,7 @@ for (const outcome of ['success', 'failure'] as const)
         const update = await updatingRuntime(t, outcome === 'failure');
         const desktop = await desktopLifecycle(update.runtime);
         t.after(() => desktop.finishSessions.resolve());
+        desktop.registerConfirmation();
         const installing = desktop.install();
         await update.installing.promise;
         const owner = await readFile(join(update.lock, 'owner.json'), 'utf8');
@@ -313,6 +381,9 @@ for (const outcome of ['success', 'failure'] as const)
           assert.equal(prevented, true);
         }
         desktop.app.quit();
+        assert.equal(desktop.closeRequests.length, 1);
+        assert.equal(desktop.snapshotDisposals(), 0);
+        await desktop.answerConfirmation(desktop.closeRequests[0], true);
         assert.equal((await desktop.install()).ok, false);
         await new Promise(resolve => setImmediate(resolve));
         assert.equal(
@@ -397,6 +468,7 @@ void test(
     const update = await updatingRuntime(t, false);
     const desktop = await desktopLifecycle(update.runtime, undefined, true);
     t.after(() => desktop.finishSessions.resolve());
+    desktop.registerConfirmation();
     const installing = desktop.install();
     await update.installing.promise;
     let prevented = false;
@@ -413,6 +485,9 @@ void test(
     // IPC remains usable after hiding; the running installer is reused.
     const secondInstall = desktop.install();
     desktop.app.quit();
+    assert.equal(desktop.closeRequests.length, 1);
+    await desktop.answerConfirmation(desktop.closeRequests[0], true);
+    assert.equal(desktop.hidden(), true, 'Clean tray quit stays hidden');
     assert.equal(desktop.trayDisposed(), true);
     assert.equal((await desktop.install()).ok, false);
     assert.equal(desktop.sessionCloses(), 0);
@@ -425,5 +500,50 @@ void test(
     await desktop.exited.promise;
     assert.equal(desktop.sessionCloses(), 1);
     assert.deepEqual(desktop.errors, []);
+  },
+);
+
+void test(
+  'canceling update restart keeps the desktop available and schedules no relaunch',
+  {timeout: 10_000},
+  async t => {
+    const update = await updatingRuntime(t, false);
+    const desktop = await desktopLifecycle(update.runtime);
+    t.after(() => desktop.finishSessions.resolve());
+    const installing = desktop.install();
+    await update.installing.promise;
+    update.finishInstall.resolve();
+    assert.equal((await installing).value?.phase, 'ready');
+    desktop.registerConfirmation();
+
+    const firstRestart = desktop.restart();
+    const [firstRequest] = desktop.closeRequests;
+    assert.equal(typeof firstRequest, 'number');
+    assert.equal(desktop.relaunches(), 0);
+    desktop.app.quit();
+    assert.deepEqual(desktop.closeRequests, [firstRequest]);
+    assert.equal(
+      (await desktop.answerConfirmation(firstRequest, true, false)).ok,
+      false,
+    );
+    assert.equal(desktop.relaunches(), 0);
+    await desktop.answerConfirmation(firstRequest, false);
+    assert.equal((await firstRestart).ok, true);
+    assert.equal(desktop.relaunches(), 0);
+    assert.equal(desktop.committedConfigurationsClose(), 0);
+    assert.equal(desktop.snapshotDisposals(), 0);
+
+    const restart = desktop.restart();
+    const nextRequest = desktop.closeRequests.at(-1)!;
+    assert.notEqual(nextRequest, firstRequest);
+    await desktop.answerConfirmation(firstRequest, true);
+    assert.equal(desktop.relaunches(), 0);
+    await desktop.answerConfirmation(nextRequest, true);
+    assert.equal((await restart).ok, true);
+    assert.equal(desktop.relaunches(), 1);
+    assert.equal(desktop.committedConfigurationsClose(), 1);
+    await desktop.waitForSessionClose();
+    desktop.finishSessions.resolve();
+    await desktop.exited.promise;
   },
 );

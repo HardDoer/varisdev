@@ -7,6 +7,7 @@ import {basename, isAbsolute} from 'node:path';
 import type {DashboardSnapshot} from './state.ts';
 import {DashboardState} from './state.ts';
 import {DashboardInputError} from './errors.ts';
+import {promptImages} from './prompt-images.mjs';
 import {nativeCommand, parseSlashCommand} from './command-catalog.mjs';
 import {readWorkspaceDiff, type WorkspaceDiff} from './workspace.ts';
 import type {SessionFeatures, SessionConfiguration} from './features.ts';
@@ -39,10 +40,12 @@ export interface StartedSession {
   id: string;
 }
 
-export type StoppedMessages = NonNullable<DashboardSnapshot['queue']>;
+export type StoppedMessages = NonNullable<DashboardSnapshot['queue']> & {
+  images?: ImageContent[];
+};
 
 export type AgentSessionRequest = {agentId: string} & (
-  | {action: 'prompt'; prompt: string}
+  | {action: 'prompt'; prompt: string; images?: ImageContent[]}
   | {action: 'configure'; configuration: SessionConfiguration}
   | {action: 'command'; command: string}
   | {action: 'compact'; instructions?: string}
@@ -84,7 +87,7 @@ export type ParentFactory = (
 ) => Promise<DashboardParent>;
 
 export interface ExternalSessionControl {
-  prompt(id: string, prompt: string): Promise<void>;
+  prompt(id: string, prompt: string, images?: ImageContent[]): Promise<void>;
   abort(id: string): Promise<StoppedMessages>;
   cancelAgent(id: string, agentId: string): Promise<void>;
   agentSession?(
@@ -115,6 +118,7 @@ interface Headquarters {
 }
 
 export interface DashboardHubSnapshot {
+  opening?: true;
   startup?: {id: string; name: string; ui: DesktopUIState};
   selectedSessionId?: string;
   launchCwd: string;
@@ -147,6 +151,30 @@ function text(value: unknown, label: string, max: number): string {
 
 export function agentCancellationId(input: unknown): string {
   return text(input, 'Agent ID', 128);
+}
+
+export function promptRequest(input: unknown): {
+  prompt: string;
+  images?: ImageContent[];
+} {
+  const values = fields(input);
+  let images: ImageContent[] | undefined;
+  try {
+    images = promptImages(values.images);
+  } catch (error) {
+    throw new DashboardInputError((error as Error).message);
+  }
+  const prompt =
+    images?.length &&
+    typeof values.prompt === 'string' &&
+    values.prompt.length <= 64000 &&
+    !values.prompt.trim()
+      ? ''
+      : text(values.prompt, 'Prompt', 64000);
+  const command = parseSlashCommand(prompt);
+  if (images?.length && command && nativeCommand(command.name))
+    throw new DashboardInputError('Images cannot be attached to commands.');
+  return {prompt, ...(images ? {images} : {})};
 }
 
 export function sessionConfiguration(input: unknown): SessionConfiguration {
@@ -187,7 +215,7 @@ export function agentSessionRequest(input: unknown): AgentSessionRequest {
   const action = values.action;
   const allowed =
     action === 'prompt'
-      ? ['prompt']
+      ? ['prompt', 'images']
       : action === 'configure'
         ? ['configuration']
         : action === 'command'
@@ -217,8 +245,7 @@ export function agentSessionRequest(input: unknown): AgentSessionRequest {
     )
   )
     throw new DashboardInputError('Unknown agent conversation field.');
-  if (action === 'prompt')
-    return {agentId, action, prompt: text(values.prompt, 'Prompt', 64000)};
+  if (action === 'prompt') return {agentId, action, ...promptRequest(values)};
   if (action === 'configure')
     return {
       agentId,
@@ -510,6 +537,7 @@ export class DashboardHub {
       );
     const startupState = startup?.[1].ui?.snapshot();
     return (this.cachedSnapshot = {
+      ...(this.starting.size ? {opening: true as const} : {}),
       ...(startup && startupState
         ? {
             startup: {
@@ -901,6 +929,7 @@ export class DashboardHub {
       controller,
       operation,
     });
+    this.changed();
     try {
       const parent = await operation;
       transferred = parent.ui === startupUI;
@@ -1278,9 +1307,9 @@ export class DashboardHub {
   }
 
   async promptSession(id: string, input: unknown): Promise<void> {
-    const prompt = text(fields(input).prompt, 'Prompt', 64000);
+    const {prompt, images} = promptRequest(input);
     const attached = this.attached(id);
-    if (attached) return attached.prompt(id, prompt);
+    if (attached) return attached.prompt(id, prompt, images);
     const entry = this.owned(id);
     if (entry.running.size >= 32)
       throw new DashboardInputError(
@@ -1291,7 +1320,7 @@ export class DashboardHub {
       throw new DashboardInputError(
         'This session is updating. Try again when it is idle.',
       );
-    void this.submit(entry, prompt);
+    void this.submit(entry, prompt, images);
   }
 
   private submit(

@@ -1,12 +1,19 @@
-/* global process, __dirname, setTimeout, clearTimeout, clearInterval, console */
+/* global process, __dirname, setTimeout, clearTimeout, clearInterval, console, document, Event */
 const assert = require('node:assert/strict');
 const {EventEmitter} = require('node:events');
 const {readFileSync, writeFileSync} = require('node:fs');
 const {join} = require('node:path');
-const {pathToFileURL} = require('node:url');
+const {pathToFileURL, URL} = require('node:url');
 const vm = require('node:vm');
 const ts = require('typescript');
-const {app, BrowserWindow, Menu, Tray, nativeImage} = require('electron');
+const {
+  app,
+  BrowserWindow,
+  ipcMain,
+  Menu,
+  Tray,
+  nativeImage,
+} = require('electron');
 const [directory, reportPath, modulePath] = process.argv.slice(2);
 app.setPath('userData', join(directory, 'profile'));
 const report = {cases: []};
@@ -21,7 +28,7 @@ let quitting = false;
 
 async function waitFor(condition) {
   for (let attempt = 0; attempt < 100; attempt++) {
-    if (condition()) return;
+    if (await condition()) return;
     await new Promise(resolve => setTimeout(resolve, 20));
   }
   throw new Error(
@@ -37,7 +44,16 @@ async function waitFor(condition) {
 async function main() {
   const {DesktopTray} = await import(pathToFileURL(modulePath));
   await app.whenReady();
-  window = new BrowserWindow({show: false, width: 800, height: 600});
+  const dashboard = join(__dirname, '../../assets/dashboard/index.html');
+  window = new BrowserWindow({
+    show: false,
+    width: 1100,
+    height: 760,
+    webPreferences: {
+      preload: join(__dirname, '../../assets/desktop/preload.cjs'),
+      backgroundThrottling: false,
+    },
+  });
   report.events = [];
   for (const event of [
     'ready-to-show',
@@ -48,11 +64,6 @@ async function main() {
     'restore',
   ])
     window.on(event, () => report.events.push(event));
-  await window.loadURL('data:text/html,<title>VarisDev tray fixture</title>');
-  // The bounded process runner starts Windows children with SW_HIDE, which
-  // overrides their first native ShowWindow call.
-  window.showInactive();
-  window.hide();
   const events = new EventEmitter();
   const states = [];
   const source = readFileSync(
@@ -71,8 +82,33 @@ async function main() {
       pieces.push(statement.getText(parsed));
     if (!ts.isFunctionDeclaration(statement)) continue;
     const name = statement.name?.text;
-    if (['showWindow', 'installTray', 'shutdown'].includes(name))
+    if (
+      [
+        'isLocalPage',
+        'trusted',
+        'handle',
+        'showWindow',
+        'installTray',
+        'finishCloseConfirmation',
+        'sendConfigurationClose',
+        'confirmCloseConfigurations',
+        'shutdown',
+      ].includes(name)
+    )
       pieces.push(statement.getText(parsed));
+    if (name === 'installHandlers') {
+      for (const item of statement.body.statements) {
+        const text = item.getText(parsed);
+        if (
+          [
+            "ipcMain.on('varisdev:register-close-confirmation',",
+            "ipcMain.on('varisdev:show-close-confirmation',",
+            "handle('varisdev:answer-close-confirmation',",
+          ].some(prefix => text.startsWith(prefix))
+        )
+          pieces.push(text);
+      }
+    }
     if (name === 'createWindow') {
       const close = statement.body.statements.find(item =>
         item.getText(parsed).startsWith("mainWindow.on('close',"),
@@ -81,11 +117,18 @@ async function main() {
       pieces.push(close.getText(parsed));
     }
   }
-  assert.equal(pieces.length, 5);
   const context = {
     app,
+    ipcMain,
+    URL,
+    pageUrl: pathToFileURL(dashboard),
     mainWindow: window,
     desktopTray: undefined,
+    sessionActions: new Set(),
+    restarting: false,
+    closeConfirmationReady: false,
+    closeConfirmationId: 0,
+    closeConfirmation: undefined,
     DesktopTray,
     Menu: {
       buildFromTemplate(template) {
@@ -144,11 +187,27 @@ async function main() {
   };
   vm.createContext(context);
   vm.runInContext(
-    ts.transpileModule(pieces.join('\n') + '\ninstallTray(); showWindow();', {
+    ts.transpileModule(pieces.join('\n') + '\ninstallTray();', {
       compilerOptions: {target: ts.ScriptTarget.ES2024},
     }).outputText,
     context,
   );
+  const fixtures = {
+    'pidev:get-state': {sessions: [], launchCwd: directory},
+    'pidev:list-agent-templates': {allTemplates: [], diagnostics: []},
+    'varisdev:get-tool-settings': {models: []},
+    'varisdev:get-update-status': {phase: 'idle'},
+    'varisdev:get-whats-new': {seen: true},
+    'varisdev:get-agent-notice': {acknowledged: true},
+    'varisdev:app-themes': {themes: [], errors: []},
+  };
+  for (const [channel, value] of Object.entries(fixtures))
+    ipcMain.handle(channel, () => ({ok: true, value}));
+  await window.loadFile(dashboard);
+  await waitFor(() => context.closeConfirmationReady);
+  // Windows may override the first native ShowWindow call in a hidden child.
+  window.showInactive();
+  vm.runInContext('showWindow();', context);
   assert.ok(context.desktopTray?.isAvailable());
   await waitFor(() => window.isVisible());
   assert.equal(tooltip, 'No open workspaces');
@@ -183,9 +242,67 @@ async function main() {
   await waitFor(() => window.isVisible());
   report.cases.push('menu and tray activation restore the existing window');
 
+  const evaluate = fn => window.webContents.executeJavaScript(`(${fn})()`);
+  await waitFor(() =>
+    evaluate(() => !document.getElementById('open-agent-templates').disabled),
+  );
+  await evaluate(() => document.getElementById('open-agent-templates').click());
+  await waitFor(() =>
+    evaluate(() => !document.getElementById('agent-template-new').disabled),
+  );
+  await evaluate(() => {
+    document.getElementById('agent-template-new').click();
+    const edit = (id, value) => {
+      const input = document.getElementById(`agent-template-${id}`);
+      input.value = value;
+      input.dispatchEvent(new Event('input', {bubbles: true}));
+    };
+    edit('name', 'Tray draft');
+    edit('instructions', 'Retain this configuration while hidden.');
+  });
   window.close();
-  menu.items.find(item => item.label === 'Quit VarisDev').click();
+  await waitFor(() => !window.isVisible());
+  assert.equal(context.closeConfirmationId, 0);
+  const quit = () =>
+    menu.items.find(item => item.label === 'Quit VarisDev').click();
+  const confirmOpen = () =>
+    evaluate(() => document.getElementById('agent-template-confirmation').open);
+  quit();
+  await waitFor(() => window.isVisible() && confirmOpen());
+  assert.match(
+    await evaluate(
+      () =>
+        document.getElementById('agent-template-confirmation-list').textContent,
+    ),
+    /Tray draft/,
+  );
+  await evaluate(() =>
+    document.getElementById('agent-template-confirmation-cancel').click(),
+  );
+  await waitFor(() => !context.closeConfirmation);
+  assert.equal(closedSessions, 0);
+  assert.equal(tray.isDestroyed(), false);
+  assert.deepEqual(
+    await evaluate(() => ({
+      open: document.getElementById('agent-templates-dialog').open,
+      instructions: document.getElementById('agent-template-instructions')
+        .value,
+    })),
+    {open: true, instructions: 'Retain this configuration while hidden.'},
+  );
+  report.cases.push(
+    'quit from the tray names pending edits and Cancel retains the editor',
+  );
+
+  quit();
+  await waitFor(confirmOpen);
+  await evaluate(() =>
+    document.getElementById('agent-template-confirmation-accept').click(),
+  );
   await waitFor(() => !!releaseSessions);
+  await waitFor(() =>
+    evaluate(() => !document.getElementById('agent-templates-dialog').open),
+  );
   assert.equal(tray.isDestroyed(), true);
   assert.equal(window.isDestroyed(), false);
   assert.equal(closedSessions, 1);

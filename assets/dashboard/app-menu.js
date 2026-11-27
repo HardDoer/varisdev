@@ -4,7 +4,6 @@ export function initAppMenu() {
   const controls = document.getElementById('application-controls');
   const button = document.getElementById('app-menu-button');
   const panel = document.getElementById('app-menu-panel');
-  const openFolder = document.getElementById('new-session');
   const settings = document.getElementById('open-session-settings');
   const approvals = document.getElementById('open-approvals');
   const resume = document.getElementById('resume-session');
@@ -69,7 +68,6 @@ export function initAppMenu() {
   aboutClose.addEventListener('click', closeAbout);
   button.addEventListener('click', toggle);
   panel.addEventListener('toggle', sync);
-  openFolder.addEventListener('click', close);
   settings.addEventListener('click', close);
   approvals.addEventListener('click', close);
   resume.addEventListener('click', close);
@@ -97,7 +95,6 @@ export function initAppMenu() {
       aboutClose.removeEventListener('click', closeAbout);
       button.removeEventListener('click', toggle);
       panel.removeEventListener('toggle', sync);
-      openFolder.removeEventListener('click', close);
       settings.removeEventListener('click', close);
       approvals.removeEventListener('click', close);
       resume.removeEventListener('click', close);

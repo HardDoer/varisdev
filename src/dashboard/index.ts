@@ -1,4 +1,5 @@
 import {createMainAgentProfile, mainAgentEntry} from '../agents/main.ts';
+import type {ImageContent} from '@earendil-works/pi-ai';
 import {discoverAgentMentions} from '../agents/mentions.ts';
 import {
   sessionEntryToContextMessages,
@@ -40,6 +41,7 @@ import {
   sessionConfiguration,
   compactionInstructions,
   agentSessionRequest,
+  promptRequest,
 } from './hub.ts';
 import {
   supportedThinkingLevels,
@@ -453,14 +455,9 @@ export function registerFactory(
             'Reload attached session resources with /reload in its terminal.',
           );
         },
-        async prompt(prompt: string) {
+        async prompt(prompt: string, images?: ImageContent[]) {
           ensureAttached(current);
-          if (
-            typeof prompt !== 'string' ||
-            !prompt.trim() ||
-            prompt.length > 64000
-          )
-            throw new Error('Prompt must contain 1 to 64000 characters.');
+          ({prompt, images} = promptRequest({prompt, images}));
           const parsed = parseSlashCommand(prompt);
           const native = parsed && nativeCommand(parsed.name);
           if (current.stopping || (current.maintaining && !native?.live))
@@ -521,7 +518,7 @@ export function registerFactory(
               approvalController = new AbortController();
             const mention = await dispatchAgentMention(
               control,
-              {text: prompt.trim()},
+              {text: prompt.trim(), images},
               ctx,
               approvalController.signal,
             );
@@ -554,10 +551,15 @@ export function registerFactory(
             ensureAttached(current);
             if (current.epoch !== epoch || current.stopping) return;
             cancelBeforeStart = false;
-            pi.sendUserMessage(prompt.trim(), {
-              deliverAs: 'steer',
-              expandPromptTemplates: true,
-            });
+            pi.sendUserMessage(
+              images?.length
+                ? [{type: 'text', text: prompt.trim()}, ...images]
+                : prompt.trim(),
+              {
+                deliverAs: 'steer',
+                expandPromptTemplates: true,
+              },
+            );
             state.record('message', prompt.trim());
           } finally {
             current.submissions--;

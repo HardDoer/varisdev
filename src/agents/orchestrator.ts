@@ -1,4 +1,7 @@
 import {randomUUID} from 'node:crypto';
+import type {ImageContent} from '@earendil-works/pi-ai';
+import type {StoppedMessages} from '../dashboard/hub.ts';
+import {appendStoppedMessages} from '../dashboard/stopped-messages.ts';
 import {ConversationState, type ConversationSnapshot} from '../conversation.ts';
 import {copyModelUsage, type ModelUsage} from '../usage.ts';
 import {agentLastUsed, retainedPrimaryId} from './retention-policy.ts';
@@ -61,14 +64,19 @@ export interface AgentWorker {
     onActivity: (activity: string) => void,
     onUsage?: (usage: ModelUsage) => void,
     onConversation?: (conversation: ConversationSnapshot) => void,
+    images?: ImageContent[],
   ): Promise<string>;
-  steer(message: string, starting: boolean): Promise<boolean>;
+  steer(
+    message: string,
+    starting: boolean,
+    images?: ImageContent[],
+  ): Promise<boolean>;
   features?(): Promise<SessionFeatures>;
   configure?(input: SessionConfiguration): Promise<SessionFeatures>;
   command?(command: string): Promise<SessionFeatures>;
   compact?(instructions?: string): Promise<void>;
   reload?(): Promise<void>;
-  clearQueue?(): {steering: string[]; followUp: string[]};
+  clearQueue?(): StoppedMessages;
   abort?(): Promise<void>;
   dispose(): void | Promise<void>;
 }
@@ -86,12 +94,15 @@ interface Job {
   worker?: AgentWorker;
   initializing?: Promise<AgentWorker>;
   input: string;
+  images?: ImageContent[];
   promptStarted?: boolean;
   controller?: AbortController;
   operation?: Promise<void>;
   disposal?: Promise<void>;
   cancellation?: Promise<void>;
   closing?: Promise<void>;
+  aborting?: Promise<StoppedMessages>;
+  stoppedMessages?: StoppedMessages;
   interaction?: Promise<unknown>;
   maintaining?: boolean;
   stopVersion?: number;
@@ -321,7 +332,7 @@ export class AgentOrchestrator {
           job.record.status === 'cancelled' ||
           job.record.status === 'cancelling'
         )
-          worker.clearQueue?.();
+          this.clearQueue(job);
         job.record.sessionFile = worker.sessionFile;
         job.record.resultFile = worker.resultFile;
         this.captureUsage(job);
@@ -351,9 +362,11 @@ export class AgentOrchestrator {
     id: string,
     message: string,
     sender?: AgentMessageSender,
+    images?: ImageContent[],
   ): Promise<AgentRecord> {
     this.ensureOpen();
-    if (!message.trim()) throw new Error('Agent message cannot be empty.');
+    if (!message.trim() && !images?.length)
+      throw new Error('Agent message cannot be empty.');
     if (message.length > 64000)
       throw new Error('Agent message cannot exceed 64000 characters.');
     const job = this.job(id);
@@ -399,6 +412,7 @@ export class AgentOrchestrator {
         }
         if (isAgentFinished(job.record.status)) {
           job.input = text;
+          job.images = images;
           job.promptStarted = false;
           job.record.status = 'queued';
           job.record.activity = 'Waiting for a worker slot';
@@ -407,11 +421,11 @@ export class AgentOrchestrator {
           job.record.output = undefined;
           job.record.outputTruncated = undefined;
           this.pump();
-        } else if (!(await worker.steer(text, !job.promptStarted))) {
+        } else if (!(await worker.steer(text, !job.promptStarted, images))) {
           await job.operation;
           continue;
         }
-        if (job.stopVersion !== stopVersion) job.worker?.clearQueue?.();
+        if (job.stopVersion !== stopVersion) this.clearQueue(job);
         ensureDelivery();
         if (
           job.record.status === 'cancelling' ||
@@ -521,19 +535,39 @@ export class AgentOrchestrator {
     });
   }
 
-  async abort(id: string): Promise<{steering: string[]; followUp: string[]}> {
+  private clearQueue(job: Job): StoppedMessages {
+    const queued = job.worker?.clearQueue?.() ?? {steering: [], followUp: []};
+    if (job.stoppedMessages) appendStoppedMessages(job.stoppedMessages, queued);
+    return queued;
+  }
+
+  async abort(id: string): Promise<StoppedMessages> {
     this.ensureOpen();
     const job = this.job(id);
-    const queue = job.worker?.clearQueue?.() ?? {steering: [], followUp: []};
+    if (job.aborting) return job.aborting;
+    const queue: StoppedMessages = {steering: [], followUp: []};
+    if (!job.promptStarted && job.images?.length) {
+      queue.steering.push(job.input);
+      queue.images = [...job.images];
+      job.images = undefined;
+    }
+    job.stoppedMessages = queue;
     const interaction = job.interaction;
-    this.cancel(id);
-    await job.operation;
-    await job.initializing?.catch(() => {});
-    await interaction;
-    await job.cancellation;
-    await job.closing;
-    await job.disposal;
-    return queue;
+    job.aborting = (async () => {
+      this.cancel(id);
+      await job.operation;
+      await job.initializing?.catch(() => {});
+      await interaction;
+      await job.cancellation;
+      await job.closing;
+      await job.disposal;
+      this.clearQueue(job);
+      return queue;
+    })().finally(() => {
+      job.aborting = undefined;
+      job.stoppedMessages = undefined;
+    });
+    return job.aborting;
   }
 
   async closeAgent(id: string): Promise<void> {
@@ -687,7 +721,7 @@ export class AgentOrchestrator {
   cancel(id: string): AgentRecord {
     const job = this.job(id);
     job.stopVersion = (job.stopVersion ?? 0) + 1;
-    job.worker?.clearQueue?.();
+    this.clearQueue(job);
     const cancellation = job.worker?.abort?.().catch(() => {});
     if (cancellation) {
       job.cancellation = Promise.all([job.cancellation, cancellation]).then(
@@ -780,6 +814,7 @@ export class AgentOrchestrator {
           this.captureConversation(job, conversation);
           this.changed();
         },
+        job.images,
       );
       signal.throwIfAborted();
       job.record.output = output.slice(0, 12000);
@@ -797,6 +832,7 @@ export class AgentOrchestrator {
           ? 'Cancelled'
           : job.record.error.slice(0, 2000);
     } finally {
+      job.images = undefined;
       this.captureUsage(job);
       this.captureContext(job);
       this.captureConversation(job);

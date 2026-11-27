@@ -42,6 +42,7 @@ import {
   sessionPrimaryClosed,
 } from './primary-session.ts';
 import {agentSessionRequest} from './hub.ts';
+import {appendStoppedMessages, clearSessionQueue} from './stopped-messages.ts';
 import type {DashboardState} from './state.ts';
 import type {DesktopStartup} from '../desktop/startup.ts';
 import {desktopResourceOptions, restoreDesktopSession} from './startup.ts';
@@ -502,9 +503,8 @@ export async function createDashboardParent(
     return operation;
   };
   const preserveQueue = () => {
-    const queued = session.clearQueue();
-    stoppedMessages?.steering.push(...queued.steering);
-    stoppedMessages?.followUp.push(...queued.followUp);
+    const queued = clearSessionQueue(session);
+    if (stoppedMessages) appendStoppedMessages(stoppedMessages, queued);
   };
   const stop = () => {
     llama.cancel();

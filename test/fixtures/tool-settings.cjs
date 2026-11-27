@@ -937,7 +937,33 @@ async function main() {
     await openConfigurations();
     assert.equal(templateReads.at(-1), directory);
     await click('agent-template-new');
+    await evaluate(() => {
+      const id = document.getElementById('agent-template-id');
+      id.value = 'pending-agent';
+      id.dispatchEvent(new Event('input', {bubbles: true}));
+    });
     await close();
+    await waitFor(
+      () => document.getElementById('agent-template-confirmation').open,
+    );
+    assert.match(
+      await evaluate(
+        () =>
+          document.getElementById('agent-template-confirmation-list')
+            .textContent,
+      ),
+      /pending-agent/,
+    );
+    await click('agent-template-confirmation-cancel');
+    assert.equal(
+      await evaluate(() => document.getElementById('agent-template-id').value),
+      'pending-agent',
+    );
+    await close();
+    await waitFor(
+      () => document.getElementById('agent-template-confirmation').open,
+    );
+    await click('agent-template-confirmation-accept');
     await waitFor(
       () => !document.getElementById('agent-templates-dialog').open,
     );

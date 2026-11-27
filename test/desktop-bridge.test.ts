@@ -542,6 +542,30 @@ void test('attached context reads live command options and resource metadata thr
   );
 });
 
+void test('attached factory forwards image prompts through Pi user messages', async () => {
+  const desktop = fakeWindow();
+  const launcher = new FactoryLauncher(async () => desktop.window);
+  const source = extensionFixture('tui', 'attached-images', launcher);
+  await source.emit('session_start');
+  await source.show();
+  const images = [
+    {type: 'image' as const, mimeType: 'image/png', data: 'YWJj'},
+  ];
+  await desktop.callbacks.prompt('', images);
+  assert.deepEqual(source.messages, [
+    {
+      prompt: [{type: 'text', text: ''}, ...images],
+      options: {deliverAs: 'steer', expandPromptTemplates: true},
+    },
+  ]);
+  await assert.rejects(
+    Promise.resolve().then(() => desktop.callbacks.prompt('/model', images)),
+    /Images cannot be attached to commands/,
+  );
+  assert.equal(source.messages.length, 1);
+  await source.emit('session_shutdown', {reason: 'quit'});
+});
+
 void test('the explicit factory command attaches the existing conversation, controls it and reuses one GUI across reloads', async () => {
   const desktop = fakeWindow();
   let launches = 0;
