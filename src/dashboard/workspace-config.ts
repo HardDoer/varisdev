@@ -1,4 +1,3 @@
-import {realpathSync} from 'node:fs';
 import {mkdir} from 'node:fs/promises';
 import {dirname, join, resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
@@ -17,6 +16,10 @@ import {
 } from '@earendil-works/pi-coding-agent';
 import {createAppResourceFilter} from './resources.ts';
 import {includeBuiltinSkills, loadBuiltinSkills} from '../builtin-skills.ts';
+import {
+  includeClaudeInstructions,
+  uniqueInstructionSources,
+} from '../context-instructions.ts';
 import {
   workspaceConfigPaths as configPaths,
   type WorkspaceConfigPaths,
@@ -64,21 +67,6 @@ const {loadPromptTemplates} = (await import(
     diagnostics: ReturnType<ResourceLoader['getPrompts']>['diagnostics'];
   };
 };
-
-function uniqueInstructionSources<T extends {path: string}>(files: T[]): T[] {
-  const unique = new Map<string, T>();
-  for (const file of files) {
-    let key: string;
-    try {
-      key = realpathSync(file.path);
-    } catch {
-      key = resolve(file.path);
-    }
-    unique.delete(key);
-    unique.set(key, file);
-  }
-  return [...unique.values()];
-}
 
 function uniqueAppendBlocks(blocks: string[]): string[] {
   return blocks.filter((block, index) => blocks.lastIndexOf(block) === index);
@@ -549,14 +537,18 @@ export function createWorkspaceConfiguration(
           const inherited = options.agentsFilesOverride?.(base) ?? base;
           if (options.noContextFiles) return inherited;
           // Retain nested instructions even when repository resources come from
-          // the canonical root, then append the workspace's instruction file.
+          // the canonical root, then append the workspace's instructions.
           const agentsFiles = options.agentsFilesOverride
             ? inherited.agentsFiles
-            : loadProjectContextFiles({cwd, agentDir});
+            : includeClaudeInstructions(
+                loadProjectContextFiles({cwd, agentDir}),
+              );
           return {
             agentsFiles: uniqueInstructionSources([
               ...agentsFiles,
-              ...textLoader.getAgentsFiles().agentsFiles,
+              ...includeClaudeInstructions(
+                textLoader.getAgentsFiles().agentsFiles,
+              ),
             ]),
           };
         },

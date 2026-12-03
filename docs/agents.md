@@ -107,7 +107,7 @@ Use **Menu → Approvals** or `/approvals` to inspect and revoke grants. These c
 
 ### Context scope and token costs
 
-`context: workspace` uses applicable project instructions and normal resource discovery. This includes configured `AGENTS.md`, `SYSTEM.md`, and `APPEND_SYSTEM.md` files. Skill descriptions are available normally; skill and prompt bodies enter the conversation when invoked.
+`context: workspace` uses applicable project instructions and normal resource discovery. This includes configured `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, and `APPEND_SYSTEM.md` files. Skill descriptions are available normally; skill and prompt bodies enter the conversation when invoked.
 
 For conversations created by VarisDev, `context: task` omits automatic instruction files and skill/prompt discovery. Profile instructions, explicit instructions, explicitly selected resources, tools, and providers remain available. `agent_spawn.context` can override the profile's scope for that launch. Neither scope copies another conversation's history.
 

@@ -242,7 +242,11 @@ export default function(api) {
   api.registerCommand('standalone-fixture', {
     description: 'Verify an installed standalone plugin',
     handler: async (args, ctx) => {
-      writeFileSync(${JSON.stringify(commandReport)}, JSON.stringify({args, cwd: ctx.cwd, mode: ctx.mode, hasUI: ctx.hasUI, doctorAvailable: api.getCommands().some(command => command.name === 'skill:doctor')}));
+      writeFileSync(${JSON.stringify(commandReport)}, JSON.stringify({
+        args, cwd: ctx.cwd, mode: ctx.mode, hasUI: ctx.hasUI,
+        doctorAvailable: api.getCommands().some(command => command.name === 'skill:doctor'),
+        instructions: ctx.getSystemPrompt().match(/(?:AGENTS|CLAUDE) instructions sentinel/g) ?? [],
+      }));
     },
   });
   api.registerTool({
@@ -457,6 +461,14 @@ void test(
     );
     const listed = await runCLI(fixture, ['list']);
     assert.ok(listed.stdout.includes(fixture.source));
+    await writeFile(
+      join(fixture.project, 'AGENTS.md'),
+      'AGENTS instructions sentinel',
+    );
+    await writeFile(
+      join(fixture.project, 'CLAUDE.md'),
+      'CLAUDE instructions sentinel',
+    );
     await assertFeatures(await parentFeatures(fixture, true));
     assert.deepEqual(await readJSON(fixture.commandReport), {
       args: 'installed-plugin',
@@ -464,6 +476,10 @@ void test(
       mode: 'rpc',
       hasUI: true,
       doctorAvailable: true,
+      instructions: [
+        'CLAUDE instructions sentinel',
+        'AGENTS instructions sentinel',
+      ],
     });
     const offline = join(fixture.directory, 'offline.mjs');
     await writeFile(
@@ -485,6 +501,16 @@ void test(
     assert.equal(headless.cwd, fixture.project);
     assert.equal(headless.hasUI, false);
     assert.equal(headless.doctorAvailable, true);
+    assert.deepEqual(headless.instructions, [
+      'CLAUDE instructions sentinel',
+      'AGENTS instructions sentinel',
+    ]);
+    await runCLI(fixture, [
+      'run',
+      '--no-context-files',
+      '/standalone-fixture without-instructions',
+    ]);
+    assert.deepEqual((await readJSON(fixture.commandReport)).instructions, []);
     for (const flag of ['--no-skills', '-ns']) {
       await runCLI(fixture, [
         'run',

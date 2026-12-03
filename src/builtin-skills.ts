@@ -1,6 +1,5 @@
 import {
   DefaultPackageManager,
-  DefaultResourceLoader,
   loadSkillsFromDir,
   SettingsManager,
   type LoadSkillsResult,
@@ -68,39 +67,5 @@ export function includeBuiltinSkills(
       ...base.skills,
     ],
     diagnostics: [...builtin.diagnostics, ...base.diagnostics],
-  };
-}
-
-/** Host the fallback in Pi's CLI loader without making it a temporary --skill. */
-export function installBuiltinSkillLoader(
-  skillsForSettings: (
-    settings: SettingsManager,
-  ) => LoadSkillsResult | undefined,
-): void {
-  // Pi's CLI constructs its loader internally. Limit the adapter to its hosting
-  // options; Pi retains argument parsing, discovery and command registration.
-  type HostedLoader = {
-    settingsManager: SettingsManager;
-    noSkills: boolean;
-    skillsOverride?: NonNullable<
-      ConstructorParameters<typeof DefaultResourceLoader>[0]['skillsOverride']
-    >;
-  };
-  const adapted = new WeakSet<DefaultResourceLoader>();
-  const reload = DefaultResourceLoader.prototype.reload;
-  DefaultResourceLoader.prototype.reload = function (options) {
-    if (!adapted.has(this)) {
-      adapted.add(this);
-      const host = this as unknown as HostedLoader;
-      const previous = host.skillsOverride;
-      host.skillsOverride = base => {
-        const builtin = host.noSkills
-          ? undefined
-          : skillsForSettings(host.settingsManager);
-        const selected = builtin ? includeBuiltinSkills(base, builtin) : base;
-        return previous?.(selected) ?? selected;
-      };
-    }
-    return reload.call(this, options);
   };
 }

@@ -389,7 +389,7 @@ void test('trust bootstrap excludes repository extensions and retains machine-lo
 void test('workspace instruction conventions and system files reload through SDK hooks', async t => {
   const f = await fixture(t);
   await f.put(join(f.cwd, 'AGENTS.md'), 'repository instructions');
-  await f.put(join(f.agentDir, 'AGENTS.md'), 'global instructions');
+  await f.put(join(f.agentDir, 'CLAUDE.md'), 'global instructions');
   await f.put(
     join(f.paths.workspaceDir, 'AGENTS.md'),
     'workspace instructions',
@@ -397,6 +397,10 @@ void test('workspace instruction conventions and system files reload through SDK
   await f.put(
     join(f.paths.workspaceDir, 'AGENTS.override.md'),
     'workspace override instructions',
+  );
+  await f.put(
+    join(f.paths.workspaceDir, 'CLAUDE.MD'),
+    'workspace Claude instructions',
   );
   await f.put(
     join(f.paths.repositoryConfigDir, 'SYSTEM.md'),
@@ -418,9 +422,19 @@ void test('workspace instruction conventions and system files reload through SDK
     {path: join(f.paths.workspaceDir, 'APPEND_SYSTEM.md')},
   ]);
   const files = f.loader.getAgentsFiles().agentsFiles;
-  assert.ok(files.some(file => file.content === 'global instructions'));
-  assert.ok(files.some(file => file.content === 'repository instructions'));
-  assert.equal(files.at(-1)?.content, 'workspace override instructions');
+  assert.deepEqual(
+    files
+      .filter(file =>
+        [f.agentDir, f.cwd, f.paths.workspaceDir].includes(dirname(file.path)),
+      )
+      .map(file => file.content),
+    [
+      'global instructions',
+      'repository instructions',
+      'workspace Claude instructions',
+      'workspace override instructions',
+    ],
+  );
   await f.put(join(f.paths.workspaceDir, 'SYSTEM.md'), 'updated system');
   await f.loader.reload();
   assert.equal(f.loader.getSystemPrompt(), 'updated system');

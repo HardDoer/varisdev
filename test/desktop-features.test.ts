@@ -150,6 +150,7 @@ export default function(pi) {
     user: join(agentDir, 'AGENTS.md'),
     ancestor: join(root, 'AGENTS.md'),
     project: join(cwd, 'AGENTS.md'),
+    claude: join(cwd, 'CLAUDE.md'),
     system: join(agentDir, 'SYSTEM.md'),
     append: join(agentDir, 'APPEND_SYSTEM.md'),
     unrelated: join(cwd, 'notes.md'),
@@ -158,6 +159,7 @@ export default function(pi) {
     writeFile(contextPaths.user, 'USER AUTOMATIC INSTRUCTIONS marker.'),
     writeFile(contextPaths.ancestor, 'ANCESTOR AUTOMATIC INSTRUCTIONS marker.'),
     writeFile(contextPaths.project, 'PROJECT AUTOMATIC INSTRUCTIONS marker.'),
+    writeFile(contextPaths.claude, 'CLAUDE AUTOMATIC INSTRUCTIONS marker.'),
     writeFile(contextPaths.system, 'CUSTOM SYSTEM PROMPT marker.'),
     writeFile(contextPaths.append, 'APPENDED SYSTEM PROMPT marker.'),
     writeFile(contextPaths.unrelated, 'UNRELATED MARKDOWN marker.'),
@@ -394,6 +396,7 @@ void test(
       contextPaths.user,
       contextPaths.ancestor,
       contextPaths.project,
+      contextPaths.claude,
     ]) {
       const file = files.find(file => file.path === path);
       assert.equal(file?.kind, 'instructions');
@@ -429,6 +432,7 @@ void test(
       'USER AUTOMATIC',
       'ANCESTOR AUTOMATIC',
       'PROJECT AUTOMATIC',
+      'CLAUDE AUTOMATIC',
       'CUSTOM SYSTEM',
       'APPENDED SYSTEM',
     ])
@@ -440,6 +444,7 @@ void test(
       contextPaths.project,
       'UPDATED PROJECT INSTRUCTIONS marker.',
     );
+    await writeFile(contextPaths.claude, 'UPDATED CLAUDE INSTRUCTIONS marker.');
     await writeFile(contextPaths.append, 'UPDATED APPEND marker.');
     assert.equal(
       (await parent.features()).contextFiles!.find(
@@ -452,6 +457,10 @@ void test(
     assert.equal(
       reloaded.find(file => file.path === contextPaths.project)?.content,
       'UPDATED PROJECT INSTRUCTIONS marker.',
+    );
+    assert.equal(
+      reloaded.find(file => file.path === contextPaths.claude)?.content,
+      'UPDATED CLAUDE INSTRUCTIONS marker.',
     );
     assert.equal(
       reloaded.find(file => file.path === contextPaths.append)?.content,

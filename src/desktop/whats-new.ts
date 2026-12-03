@@ -7,6 +7,12 @@ export interface DesktopWhatsNewState {
 
 const releases = new Map<string, readonly string[]>([
   [
+    '3.2.0',
+    [
+      'Load CLAUDE.md and AGENTS.md as conversation context, together or on their own.',
+    ],
+  ],
+  [
     '3.1.0',
     [
       'Paste one or more images into the conversation prompt.',
